@@ -529,6 +529,35 @@ private fun App() {
         liveParts[partId] = block
     }
 
+    /** Адреса распознавания речи: текущий, затем из остальных настроенных адресов.
+     *  Нужно, когда открыто через Funnel (lenovo…), а ASR живёт на другой машине. */
+    fun speechCandidates(): List<String> {
+        val list = LinkedHashSet<String>()
+        if (prefs.speechUrl.isNotBlank()) list.add(prefs.speechUrl.trim())
+        list.add(prefs.activeSpeechUrl.trim())
+        if (prefs.tailscaleUrl.isNotBlank()) list.add(speechUrlFor(prefs.tailscaleUrl))
+        if (prefs.baseUrl.isNotBlank()) list.add(speechUrlFor(prefs.baseUrl))
+        return list.filter { it.isNotBlank() }
+    }
+
+    fun transcribeWithFallback(wav: ByteArray): String {
+        var last: Exception? = null
+        for (url in speechCandidates()) {
+            try {
+                val api = ApiClient(
+                    prefs.activeBaseUrl.ifBlank { prefs.baseUrl },
+                    prefs.user, prefs.password, url
+                )
+                val text = api.transcribe(wav)
+                if (url != prefs.activeSpeechUrl) prefs.activeSpeechUrl = url
+                return text
+            } catch (e: Exception) {
+                last = e
+            }
+        }
+        throw last ?: RuntimeException("Распознавание недоступно")
+    }
+
     fun liveTextOf(partId: String): String = (liveParts[partId] as? TextBlock)?.text ?: ""
     val streamRef = remember { mutableStateOf<EventStream?>(null) }
 
@@ -1585,14 +1614,14 @@ private fun App() {
                 return@launch
             }
             try {
-                val text = withContext(Dispatchers.IO) { client().transcribe(wav) }
+                val text = withContext(Dispatchers.IO) { transcribeWithFallback(wav) }
                 if (text.isBlank()) {
                     status = "Не удалось распознать речь"
                 } else {
                     input = if (input.isBlank()) text else input.trimEnd() + " " + text
                 }
             } catch (e: Exception) {
-                status = e.message ?: "Ошибка распознавания"
+                status = "Распознавание недоступно: " + (e.message ?: "нет связи")
             } finally {
                 transcribing = false
             }
