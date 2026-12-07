@@ -593,13 +593,14 @@ private fun App() {
             }
             else -> {
                 var result = ""
-                if (pingUrl(ts, 1500)) result = ts
-                if (result.isBlank() && cached.isNotBlank() && cached != ts &&
-                    pingUrl(cached, 1500)
-                ) result = cached
-                if (result.isBlank() && pub.isNotBlank() && pub != ts && pub != cached &&
-                    pingUrl(pub, 2500)
-                ) result = pub
+                // Сначала уже известный адрес: обычно он и рабочий.
+                val ordered = listOf(cached, ts, pub).filter { it.isNotBlank() }.distinct()
+                for (url in ordered) {
+                    if (pingUrl(url, 2500)) {
+                        result = url
+                        break
+                    }
+                }
                 if (result.isBlank() && pub.isNotBlank()) result = pub
                 result
             }
@@ -1781,9 +1782,21 @@ private fun App() {
     LaunchedEffect(Unit) {
         if (!prefs.isConfigured()) return@LaunchedEffect
         launch { syncProfiles() }
-        try {
+        // Известный адрес применяем сразу: пинг по мобильной сети может
+        // занимать секунды, а список сессий должен открываться без ожидания.
+        val cachedBase = prefs.activeBaseUrl.ifBlank { prefs.baseUrl }.trim().trimEnd('/')
+        if (cachedBase.isNotBlank()) {
+            prefs.activeBaseUrl = cachedBase
+            if (activeBaseUrl.isBlank()) activeBaseUrl = cachedBase
+            if (prefs.activeSpeechUrl.isBlank()) prefs.activeSpeechUrl = speechUrlFor(cachedBase)
+        }
+        launch {
+            val before = prefs.activeBaseUrl
             val connected = resolveConnection()
             if (!connected && status.isBlank()) status = "Сервер недоступен"
+            if (prefs.activeBaseUrl != before && screen == Screen.SESSIONS) loadProjects()
+        }
+        try {
             // Списки грузим сразу и параллельно, чтобы не тормозить показ чата.
             val projectsJob = async(Dispatchers.IO) { collectProjects() }
             val modelsJob = async { fetchModels() }
