@@ -356,12 +356,22 @@ private fun isTailscaleLike(url: String): Boolean {
 }
 
 private fun speechUrlFor(baseUrl: String): String {
+    speechEndpoints(baseUrl).firstOrNull().orEmpty()
+}
+
+/** Варианты адреса распознавания для базового URL: проксируемый /speech или :18080. */
+private fun speechEndpoints(baseUrl: String): List<String> {
     val base = baseUrl.trim().trimEnd('/')
-    if (base.isBlank()) return ""
-    if (base.contains("gmpony.alfanomy.ru")) return "$base/speech/inference"
-    val host = runCatching { java.net.URI(base).host }.getOrNull()
-    if (!host.isNullOrBlank()) return "http://$host:18080/inference"
-    return "$base/speech/inference"
+    if (base.isBlank()) return emptyList()
+    val uri = runCatching { java.net.URI(base) }.getOrNull()
+    val host = uri?.host
+    val out = LinkedHashSet<String>()
+    if (uri?.scheme == "https") out.add("$base/speech/inference")
+    if (!host.isNullOrBlank() && host != "localhost" && !host.contains(":")) {
+        out.add("http://$host:18080/inference")
+    }
+    if (out.isEmpty()) out.add("$base/speech/inference")
+    return out.toList()
 }
 
 private fun prettyModel(id: String): String =
@@ -535,8 +545,8 @@ private fun App() {
         val list = LinkedHashSet<String>()
         if (prefs.speechUrl.isNotBlank()) list.add(prefs.speechUrl.trim())
         list.add(prefs.activeSpeechUrl.trim())
-        if (prefs.tailscaleUrl.isNotBlank()) list.add(speechUrlFor(prefs.tailscaleUrl))
-        if (prefs.baseUrl.isNotBlank()) list.add(speechUrlFor(prefs.baseUrl))
+        speechEndpoints(prefs.tailscaleUrl).forEach { list.add(it) }
+        speechEndpoints(prefs.baseUrl).forEach { list.add(it) }
         return list.filter { it.isNotBlank() }
     }
 

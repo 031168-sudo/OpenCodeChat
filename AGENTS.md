@@ -183,11 +183,12 @@ whisper base идёт медленнее реального времени (11 �
 - Приложение менять не нужно: для адреса без `gmpony.alfanomy.ru` функция
   `speechUrlFor()` даёт `http://<host>:18080/inference`, то есть
   `http://opencode.tailaf52ce.ts.net:18080/inference` через Tailscale.
-- При открытии через Funnel (`lenovo.tailaf52ce.ts.net`) адрес распознавания
-  выводится из этого хоста и не работает: ASR живёт на этой машине. Поэтому
-  `transcribeWithFallback()` перебирает адреса — ручной «адрес распознавания»,
-  активный, затем хосты из настроек Tailscale и публичного адреса, — и
-  запоминает рабочий. Обновление Debian до 13 (Python 3.13) потребовало
+- На Lenovo распознавание тоже стоит и проксируется: `POST
+  https://lenovo.tailaf52ce.ts.net/speech/inference` отвечает 200. Поэтому для
+  https-адресов `speechEndpoints()` сначала даёт `<base>/speech/inference`, а
+  вторым вариантом — `http://<host>:18080/inference` (эта машина). Ручной
+  «адрес распознавания», активный адрес и хосты Tailscale/публичного адреса
+  перебираются в `transcribeWithFallback()`, рабочий запоминается. Обновление Debian до 13 (Python 3.13) потребовало
   переустановить `sherpa-onnx`, `onnxruntime`, `tokenizers`, `numpy` и вернуть
   cron (`@reboot` + keepalive) для `~/vosk/start.sh`.
 - Ограничения: английский текст идёт без пунктуации; незнакомые английские
