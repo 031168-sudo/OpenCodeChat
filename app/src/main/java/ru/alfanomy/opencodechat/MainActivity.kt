@@ -355,9 +355,8 @@ private fun isTailscaleLike(url: String): Boolean {
     return false
 }
 
-private fun speechUrlFor(baseUrl: String): String {
+private fun speechUrlFor(baseUrl: String): String =
     speechEndpoints(baseUrl).firstOrNull().orEmpty()
-}
 
 /** Варианты адреса распознавания для базового URL: проксируемый /speech или :18080. */
 private fun speechEndpoints(baseUrl: String): List<String> {
