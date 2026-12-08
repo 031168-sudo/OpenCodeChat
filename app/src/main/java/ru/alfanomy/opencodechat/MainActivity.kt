@@ -77,7 +77,6 @@ import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.CreateNewFolder
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -88,7 +87,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
@@ -102,7 +100,6 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -116,7 +113,6 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -186,7 +182,6 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Calendar
 import java.util.Date
-import java.util.UUID
 import kotlin.math.absoluteValue
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -196,8 +191,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -440,15 +433,6 @@ private fun App() {
     var themeMode by remember { mutableStateOf(prefs.themeMode) }
     var fontName by remember { mutableStateOf(prefs.fontFamily) }
     var fontScale by remember { mutableStateOf(prefs.fontScale) }
-    var profiles by remember { mutableStateOf(prefs.profiles) }
-    var activeProfileId by remember { mutableStateOf(prefs.activeProfileId) }
-    var profileSyncError by remember { mutableStateOf("") }
-    var profileSyncing by remember { mutableStateOf(false) }
-    val profileSyncMutex = remember { Mutex() }
-    var scopePath by remember {
-        mutableStateOf(prefs.profiles.firstOrNull { it.id == prefs.activeProfileId }?.root?.trimEnd('/') ?: "")
-    }
-
     var projects by remember { mutableStateOf<List<Project>>(emptyList()) }
     var directory by remember { mutableStateOf(prefs.directory) }
     var sessions by remember { mutableStateOf<List<ChatSession>>(emptyList()) }
@@ -499,7 +483,7 @@ private fun App() {
     var showUsage by remember { mutableStateOf(false) }
     var projectUsage by remember { mutableStateOf<ProjectUsage?>(null) }
     var showProjectUsage by remember { mutableStateOf(false) }
-    var projectUsageIsProfile by remember { mutableStateOf(false) }
+    var projectUsageAll by remember { mutableStateOf(false) }
     var projectUsagePeriod by remember { mutableStateOf(UsagePeriod.MONTH) }
     var projectUsageCustomStart by remember { mutableStateOf(startOfMonth(System.currentTimeMillis())) }
     var projectUsageCustomEnd by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -736,7 +720,7 @@ private fun App() {
 
     fun loadProjectUsage() {
         val dir = projectUsageDirectory
-        val recursive = projectUsageIsProfile
+        val recursive = projectUsageAll
         val (from, to) = usageRange(projectUsagePeriod, projectUsageCustomStart, projectUsageCustomEnd)
         projectUsageRequest += 1
         val request = projectUsageRequest
@@ -756,7 +740,7 @@ private fun App() {
         val dir = directory
         if (dir.isBlank()) return
         projectUsageDirectory = dir
-        projectUsageIsProfile = false
+        projectUsageAll = false
         projectUsage = null
         showProjectUsage = true
         loadProjectUsage()
@@ -884,246 +868,12 @@ private fun App() {
 
     val watchJob = remember { mutableStateOf<Job?>(null) }
 
-    fun switchProfile(id: String) {
-        if (id == prefs.activeProfileId) {
-            // Повторный выбор профиля возвращает из общего списка в его корень.
-            scopePath = prefs.profiles.firstOrNull { it.id == id }?.root?.trimEnd('/') ?: ""
-            return
-        }
-        watchJob.value?.cancel()
-        watchJob.value = null
-        stopStream()
-        prefs.activeProfileId = id
-        activeProfileId = id
-        val p = prefs.profiles.firstOrNull { it.id == id }
-        scopePath = p?.root?.trimEnd('/') ?: ""
-        // У профиля свои модель, агент, вариант и последняя сессия.
-        providerId = prefs.providerId
-        modelId = prefs.modelId
-        agent = prefs.agent
-        variant = prefs.variant
-        ensureModelAvailable(models)
-        hiddenModels = prefs.hiddenModels
-        directory = prefs.directory
-        current = null
-        messages = emptyList()
-        input = ""
-        attachments = emptyList()
-        pickedMentions = emptyList()
-        showMentionPicker = false
-        liveAssistantId = null
-        liveClear()
-        busy = false
-        status = ""
-        pendingPermission = null
-        pendingForm = null
-        contextUsed = 0L
-        if (screen == Screen.CHAT || screen == Screen.SESSIONS || screen == Screen.FILES) {
-            screen = Screen.PROJECTS
-        }
-        if (screen == Screen.SETTINGS) settingsFrom = Screen.PROJECTS
-        loadProjects()
-    }
-
-    /**
-     * /profiles/api живёт на публичном прокси (там же, где веб-UI), поэтому
-     * синхронизацию ведём через публичный адрес, даже если основные запросы
-     * идут по Tailscale. Если публичный адрес не задан — через активный.
-     */
-    fun profilesClient() = ApiClient(
-        prefs.baseUrl.trim().trimEnd('/').ifBlank {
-            prefs.activeBaseUrl.trim().trimEnd('/')
-        },
-        prefs.user, prefs.password
-    )
-
-    /**
-     * Забирает общий список профилей с сервера. При первом синке локальные
-     * профили (если они были до этой версии) добавляются на сервер, дальше
-     * сервер — источник истины. При ошибке остаётся локальный кэш.
-     */
-    suspend fun syncProfiles(): Boolean = profileSyncMutex.withLock {
-        profileSyncing = true
-        try {
-            val api = profilesClient()
-            val remoteResult = withContext(Dispatchers.IO) {
-                runCatching { api.listProfiles() }
-            }
-            if (remoteResult.isFailure) {
-                val msg = remoteResult.exceptionOrNull()?.message
-                    ?: "Не удалось загрузить профили"
-                profileSyncError = if (msg.contains("404")) {
-                    "Сервер не поддерживает /profiles/api — профили хранятся локально"
-                } else {
-                    msg
-                }
-                return@withLock false
-            }
-            var remote = remoteResult.getOrThrow()
-
-            if (!prefs.profilesSynced || prefs.profiles.any { it.id.startsWith("local-") }) {
-                val local = prefs.profiles
-                val missing = local.filter { lp ->
-                    remote.none {
-                        it.name == lp.name &&
-                            it.root.trimEnd('/') == lp.root.trimEnd('/')
-                    }
-                }
-                if (missing.isNotEmpty()) {
-                    val saved = withContext(Dispatchers.IO) {
-                        missing.map { lp -> runCatching { api.saveProfile(lp.name, lp.root) } }
-                    }
-                    val failed = saved.firstOrNull { it.isFailure }
-                    if (failed != null) {
-                        profileSyncError = failed.exceptionOrNull()?.message
-                            ?: "Не удалось сохранить локальные профили"
-                        return@withLock false
-                    }
-                    remote = withContext(Dispatchers.IO) {
-                        runCatching { api.listProfiles() }.getOrDefault(remote)
-                    }
-                }
-            }
-
-            withContext(Dispatchers.Main) {
-                prefs.saveProfiles(remote)
-                prefs.profilesSynced = true
-                profiles = prefs.profiles
-                val active = prefs.activeProfileId
-                if (active.isNotBlank() && remote.none { it.id == active }) {
-                    prefs.activeProfileId = ""
-                    activeProfileId = ""
-                    scopePath = ""
-                } else {
-                    activeProfileId = prefs.activeProfileId
-                    scopePath = remote.firstOrNull { it.id == active }?.root?.trimEnd('/') ?: ""
-                }
-                profileSyncError = ""
-            }
-            true
-        } finally {
-            profileSyncing = false
-        }
-    }
-
-    fun addProfile(name: String, root: String) {
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { profilesClient().saveProfile(name, root) }
-            }
-            val saved = result.getOrNull()
-            if (saved == null) {
-                // Новый/чужой сервер может не иметь /profiles/api. Профиль
-                // всё равно должен работать локально, а при появлении API
-                // синхронизация перенесёт его на сервер.
-                val local = Profile(
-                    "local-" + UUID.randomUUID().toString(),
-                    name.trim(),
-                    root.trim().trimEnd('/')
-                )
-                prefs.saveProfiles(prefs.profiles + local)
-                profiles = prefs.profiles
-                profileSyncError = "Профиль сохранён локально: сервер не поддерживает /profiles/api"
-                switchProfile(local.id)
-                return@launch
-            }
-            syncProfiles()
-            if (prefs.profiles.none { it.id == saved.id }) {
-                prefs.saveProfiles(prefs.profiles + saved)
-                profiles = prefs.profiles
-            }
-            switchProfile(saved.id)
-        }
-    }
-
-    fun updateProfile(p: Profile) {
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { profilesClient().saveProfile(p.name, p.root, p.id) }
-            }
-            val saved = result.getOrNull()
-            if (saved == null) {
-                if (p.id.startsWith("local-")) {
-                    val local = p.copy(name = p.name.trim(), root = p.root.trim().trimEnd('/'))
-                    prefs.saveProfiles(prefs.profiles.map { if (it.id == p.id) local else it })
-                    profiles = prefs.profiles
-                    if (prefs.activeProfileId == p.id) {
-                        scopePath = local.root.trimEnd('/')
-                        loadProjects()
-                    }
-                    profileSyncError = "Профиль сохранён локально: сервер не поддерживает /profiles/api"
-                } else {
-                    profileSyncError = result.exceptionOrNull()?.message
-                        ?: "Не удалось сохранить профиль"
-                }
-                return@launch
-            }
-            // Если профиль был только локальным, сервер выдал новый id.
-            if (prefs.activeProfileId == p.id && saved.id != p.id) {
-                prefs.activeProfileId = saved.id
-                activeProfileId = saved.id
-            }
-            if (prefs.profiles.any { it.id == saved.id }) {
-                prefs.saveProfiles(prefs.profiles.map { if (it.id == saved.id) saved else it })
-            } else if (prefs.profiles.any { it.id == p.id }) {
-                prefs.saveProfiles(prefs.profiles.map { if (it.id == p.id) saved else it })
-            } else {
-                prefs.saveProfiles(prefs.profiles + saved)
-            }
-            profiles = prefs.profiles
-            syncProfiles()
-            if (prefs.activeProfileId == saved.id) {
-                scopePath = saved.root.trimEnd('/')
-                loadProjects()
-            }
-        }
-    }
-
-    fun deleteProfile(id: String) {
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { profilesClient().deleteProfile(id) }
-            }
-            if (result.isFailure) {
-                if (id.startsWith("local-")) {
-                    prefs.saveProfiles(prefs.profiles.filterNot { it.id == id })
-                    profiles = prefs.profiles
-                    profileSyncError = ""
-                    if (prefs.activeProfileId == id) switchProfile("")
-                } else {
-                    profileSyncError = result.exceptionOrNull()?.message
-                        ?: "Не удалось удалить профиль"
-                }
-                return@launch
-            }
-            prefs.saveProfiles(prefs.profiles.filterNot { it.id == id })
-            profiles = prefs.profiles
-            syncProfiles()
-            if (prefs.activeProfileId == id) switchProfile("")
-        }
-    }
-
-    LaunchedEffect(screen) {
-        if (screen == Screen.SETTINGS && prefs.isConfigured()) syncProfiles()
-    }
-
-    fun openProfileUsage() {
-        val root = profiles.firstOrNull { it.id == activeProfileId }?.root?.trimEnd('/') ?: ""
-        projectUsageDirectory = root
-        projectUsageIsProfile = true
+    fun openAllUsage() {
+        projectUsageDirectory = ""
+        projectUsageAll = true
         projectUsage = null
         showProjectUsage = true
         loadProjectUsage()
-    }
-
-    fun scopeUp() {
-        if (scopePath.isBlank()) return
-        val p = parentPath(scopePath).trimEnd('/')
-        scopePath = p.ifBlank { "/" }
-    }
-
-    fun scopeToProfile() {
-        scopePath = profiles.firstOrNull { it.id == activeProfileId }?.root?.trimEnd('/') ?: ""
     }
 
     /**
@@ -1199,6 +949,7 @@ private fun App() {
         prefs.lastSessionId = s.id
         prefs.lastSessionTitle = s.title
         screen = Screen.CHAT
+        if (agents.isEmpty()) loadAgents()
         attachments = emptyList()
         pickedMentions = emptyList()
         showMentionPicker = false
@@ -1251,42 +1002,6 @@ private fun App() {
             } finally {
                 busy = false
             }
-        }
-    }
-
-    /**
-     * Короткая сводка настроек профиля для списка в настройках. Для
-     * активного профиля берём текущее состояние, для остальных — scoped prefs.
-     */
-    fun profileSummaryText(p: Profile): String {
-        val pid = if (p.id == activeProfileId) providerId else prefs.providerIdFor(p.id)
-        val mid = if (p.id == activeProfileId) modelId else prefs.modelIdFor(p.id)
-        val ag = if (p.id == activeProfileId) agent else prefs.agentFor(p.id)
-        val v = if (p.id == activeProfileId) variant else prefs.variantFor(p.id)
-        val hidden = if (p.id == activeProfileId) hiddenModels.size else prefs.hiddenModelsFor(p.id).size
-        val vLabel = if (v.isBlank() || v == "default") "Default" else v
-        val hiddenLabel = if (hidden > 0) " · скрыто: $hidden" else ""
-        return "$pid/$mid · $ag · $vLabel$hiddenLabel"
-    }
-
-    /**
-     * «Настроить» у профиля: активируем его и открываем последнюю сессию,
-     * где модель/агент/вариант меняются в шапке чата. Если сессии нет —
-     * остаёмся на проектах профиля.
-     */
-    fun configureProfile(id: String) {
-        if (id != prefs.activeProfileId) switchProfile(id)
-        val sid = prefs.lastSessionId
-        if (sid.isNotBlank()) {
-            openSession(
-                ChatSession(
-                    sid,
-                    prefs.lastSessionTitle.ifBlank { "Сессия" },
-                    prefs.directory
-                )
-            )
-        } else {
-            screen = Screen.PROJECTS
         }
     }
 
@@ -1765,14 +1480,6 @@ private fun App() {
         val name = newName.trim()
         val parent = newParent.trim().ifBlank { "/" }
         if (name.isBlank()) return
-        val root = profiles.firstOrNull { it.id == activeProfileId }?.root?.trimEnd('/') ?: ""
-        if (root.isNotBlank()) {
-            val p = parent.trimEnd('/')
-            if (p != root && !p.startsWith("$root/")) {
-                newProjectError = "Проект должен быть внутри $root"
-                return
-            }
-        }
         newProjectError = ""
         run {
             val path = withContext(Dispatchers.IO) { client().createProject(parent, name) }
@@ -1790,7 +1497,6 @@ private fun App() {
 
     LaunchedEffect(Unit) {
         if (!prefs.isConfigured()) return@LaunchedEffect
-        launch { syncProfiles() }
         // Известный адрес применяем сразу: пинг по мобильной сети может
         // занимать секунды, а список сессий должен открываться без ожидания.
         val cachedBase = prefs.activeBaseUrl.ifBlank { prefs.baseUrl }.trim().trimEnd('/')
@@ -1899,15 +1605,6 @@ private fun App() {
         val key = it.providerId + "/" + it.modelId
         key !in hiddenModels || (it.providerId == providerId && it.modelId == modelId)
     }
-    val visibleProjects = projects.filter { p ->
-        if (scopePath.isBlank()) true
-        else {
-            val s = scopePath.trimEnd('/')
-            p.worktree.trimEnd('/') == s || p.worktree.startsWith("$s/")
-        }
-    }
-    val activeProfile = profiles.firstOrNull { it.id == activeProfileId }
-
     val darkTheme = when (themeMode) {
         "light" -> false
         "dark" -> true
@@ -1943,16 +1640,6 @@ private fun App() {
                     speechUrl = speechUrl, activeBaseUrl = activeBaseUrl,
                     defaultRoot = defaultRoot,
                     themeMode = themeMode, fontName = fontName, fontScale = fontScale,
-                    profiles = profiles, activeProfileId = activeProfileId,
-                    profileSyncError = profileSyncError,
-                    profileSyncing = profileSyncing,
-                    profileSummary = { p -> profileSummaryText(p) },
-                    onRefreshProfiles = { scope.launch { syncProfiles() } },
-                    onConfigureProfile = { configureProfile(it) },
-                    onActivateProfile = { switchProfile(it) },
-                    onAddProfile = { n, r -> addProfile(n, r) },
-                    onUpdateProfile = { updateProfile(it) },
-                    onDeleteProfile = { deleteProfile(it) },
                     onThemeMode = { themeMode = it; prefs.themeMode = it },
                     onFontName = { fontName = it; prefs.fontFamily = it },
                     onFontScale = { fontScale = it; prefs.fontScale = it },
@@ -1991,26 +1678,15 @@ private fun App() {
                 )
 
                 Screen.PROJECTS -> ProjectsScreen(
-                    projects = visibleProjects, busy = busy, status = status,
-                    profileName = activeProfile?.name ?: "Все проекты",
-                    profiles = profiles, activeProfileId = activeProfileId, scopePath = scopePath,
+                    projects = projects, busy = busy, status = status,
                     onOpen = { openProject(it) },
                     onNew = {
-                        newParent = (activeProfile?.root?.ifBlank { scopePath } ?: scopePath)
-                            .ifBlank { prefs.defaultRoot }
-                            .ifBlank { prefs.parentDir }
+                        newParent = prefs.defaultRoot.ifBlank { prefs.parentDir }
                         newProjectError = ""
                         showNewProject = true
                     },
                     onReload = { loadProjects() },
-                    onSelectProfile = { switchProfile(it) },
-                    onOpenProfiles = { settingsFrom = Screen.PROJECTS; screen = Screen.SETTINGS },
-                    onScopeUp = { scopeUp() },
-                    onScopeRoot = { scopeToProfile() },
-                    // «Все проекты» — это не просто сброс области, а выход
-                    // из профиля: чип профиля должен смениться на «Все проекты».
-                    onAllProjects = { switchProfile("") },
-                    onUsage = { openProfileUsage() },
+                    onUsage = { openAllUsage() },
                     onSettings = { settingsFrom = Screen.PROJECTS; screen = Screen.SETTINGS }
                 )
 
@@ -2044,7 +1720,8 @@ private fun App() {
                     recording = recording, recordSeconds = recordSeconds, transcribing = transcribing,
                     onMic = { onMicTap() },
                     connectionKind = activeKind,
-                    profileName = activeProfile?.name ?: "Все проекты",
+                    agents = agents, agent = agent,
+                    onSelectAgent = { agent = it; prefs.agent = it },
                     sessionId = current?.id.orEmpty(),
                     historyLoading = historyLoading,
                     historyHasMore = historyHasMore,
@@ -2220,12 +1897,11 @@ private fun App() {
     }
 
     if (showProjectUsage) {
-        val profileRoot = activeProfile?.root?.trimEnd('/') ?: ""
         ProjectUsageDialog(
             usage = projectUsage,
-            directory = if (projectUsageIsProfile) profileRoot.ifBlank { "Все проекты" } else directory,
-            title = if (projectUsageIsProfile) "Использование профиля" else "Использование проекта",
-            subject = if (projectUsageIsProfile) "Профиль" else "Проект",
+            directory = if (projectUsageAll) "Все каталоги" else directory,
+            title = if (projectUsageAll) "Использование" else "Использование проекта",
+            subject = if (projectUsageAll) "Все проекты" else "Проект",
             period = projectUsagePeriod,
             customStart = projectUsageCustomStart,
             customEnd = projectUsageCustomEnd,
@@ -2276,15 +1952,6 @@ private fun SettingsScreen(
     tailscaleUrl: String, connectionMode: String, speechUrl: String, activeBaseUrl: String,
     defaultRoot: String,
     themeMode: String, fontName: String, fontScale: Float,
-    profiles: List<Profile>, activeProfileId: String,
-    profileSyncError: String, profileSyncing: Boolean,
-    profileSummary: (Profile) -> String,
-    onRefreshProfiles: () -> Unit,
-    onConfigureProfile: (String) -> Unit,
-    onActivateProfile: (String) -> Unit,
-    onAddProfile: (String, String) -> Unit,
-    onUpdateProfile: (Profile) -> Unit,
-    onDeleteProfile: (String) -> Unit,
     onThemeMode: (String) -> Unit, onFontName: (String) -> Unit, onFontScale: (Float) -> Unit,
     onTailscaleUrl: (String) -> Unit, onConnectionMode: (String) -> Unit, onSpeechUrl: (String) -> Unit,
     onDefaultRoot: (String) -> Unit,
@@ -2293,9 +1960,6 @@ private fun SettingsScreen(
     onSave: () -> Unit
 ) {
     var showPassword by remember { mutableStateOf(false) }
-    var showProfileDialog by remember { mutableStateOf(false) }
-    var editingProfile by remember { mutableStateOf<Profile?>(null) }
-    var confirmDeleteProfile by remember { mutableStateOf<Profile?>(null) }
     Scaffold(topBar = {
         TopAppBar(
             title = { Text("Настройки") },
@@ -2410,8 +2074,7 @@ private fun SettingsScreen(
                 placeholder = { Text("/home/пользователь/проекты") }
             )
             Text(
-                "Отсюда создаются новые проекты, если у профиля не задана своя папка. " +
-                    "Пусто — /.",
+                "Отсюда создаются новые проекты. Пусто — /.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2421,87 +2084,6 @@ private fun SettingsScreen(
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(Modifier.height(20.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Профили", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Spacer(Modifier.weight(1f))
-                TextButton(
-                    onClick = onRefreshProfiles,
-                    enabled = !profileSyncing
-                ) { Text(if (profileSyncing) "Обновление…" else "Обновить") }
-            }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Имя и папка общие с веб-интерфейсом. Модель, агент и вариант — локальные; «Настроить» открывает чат с нужными настройками. Логин общий.",
-                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (profileSyncError.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Синхронизация: $profileSyncError",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            if (profiles.isEmpty()) {
-                Text(
-                    "Профилей пока нет. Добавьте, например, «Алиса» и «Боб» и укажите каждому свою папку.",
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            profiles.forEach { p ->
-                Row(
-                    Modifier.fillMaxWidth()
-                        .clickable { onActivateProfile(p.id) }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(
-                        selected = p.id == activeProfileId,
-                        onClick = { onActivateProfile(p.id) }
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(p.name, fontWeight = FontWeight.Medium)
-                        Text(
-                            p.root.ifBlank { "все проекты" },
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            profileSummary(p),
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        TextButton(
-                            onClick = { onConfigureProfile(p.id) },
-                            contentPadding = PaddingValues(0.dp),
-                            modifier = Modifier.heightIn(min = 0.dp)
-                        ) {
-                            Text("Настроить", fontSize = 12.sp)
-                        }
-                    }
-                    IconButton(onClick = { editingProfile = p; showProfileDialog = true }) {
-                        Icon(Icons.Filled.Edit, contentDescription = "Изменить профиль")
-                    }
-                    IconButton(onClick = { confirmDeleteProfile = p }) {
-                        Icon(Icons.Filled.Delete, contentDescription = "Удалить профиль")
-                    }
-                }
-            }
-            TextButton(
-                onClick = { editingProfile = null; showProfileDialog = true },
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("+ Добавить профиль") }
             Spacer(Modifier.height(20.dp))
             Text("Сервер", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Spacer(Modifier.height(8.dp))
@@ -2540,90 +2122,6 @@ private fun SettingsScreen(
             Spacer(Modifier.height(20.dp))
         }
     }
-
-    if (showProfileDialog) {
-        ProfileEditDialog(
-            initial = editingProfile,
-            defaultRoot = defaultRoot,
-            onDismiss = { showProfileDialog = false },
-            onSave = { name, root ->
-                val e = editingProfile
-                if (e == null) onAddProfile(name, root)
-                else onUpdateProfile(e.copy(name = name, root = root))
-                showProfileDialog = false
-            }
-        )
-    }
-
-    confirmDeleteProfile?.let { p ->
-        AlertDialog(
-            onDismissRequest = { confirmDeleteProfile = null },
-            title = { Text("Удалить профиль?") },
-            text = { Text("Профиль «${p.name}» будет удалён. Проекты и сессии на сервере останутся.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    onDeleteProfile(p.id)
-                    confirmDeleteProfile = null
-                }) { Text("Удалить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDeleteProfile = null }) { Text("Отмена") }
-            }
-        )
-    }
-}
-
-@Composable
-private fun ProfileEditDialog(
-    initial: Profile?,
-    defaultRoot: String,
-    onDismiss: () -> Unit,
-    onSave: (String, String) -> Unit
-) {
-    var name by remember(initial?.id) { mutableStateOf(initial?.name ?: "") }
-    var root by remember(initial?.id, defaultRoot) {
-        mutableStateOf(initial?.root ?: if (initial == null) defaultRoot else "")
-    }
-    val rootValid = root.isBlank() || root.trim().startsWith("/")
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "Новый профиль" else "Профиль") },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Имя") }
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = root,
-                    onValueChange = { root = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Папка проектов") },
-                    placeholder = { Text("/home/пользователь/проекты") },
-                    isError = !rootValid
-                )
-                Text(
-                    if (!rootValid) "Нужен абсолютный путь, например /home/пользователь/проекты"
-                    else "Папка создастся при первом проекте. Пусто — все проекты.",
-                    fontSize = 11.sp,
-                    color = if (!rootValid) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onSave(name.trim(), root.trim()) },
-                enabled = name.isNotBlank() && rootValid
-            ) { Text("Сохранить") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } }
-    )
 }
 
 private val avatarPalette = mapOf(
@@ -2708,145 +2206,23 @@ private fun ProjectAvatar(p: Project) {
 @Composable
 private fun ProjectsScreen(
     projects: List<Project>, busy: Boolean, status: String,
-    profileName: String, profiles: List<Profile>, activeProfileId: String, scopePath: String,
     onOpen: (Project) -> Unit, onNew: () -> Unit, onReload: () -> Unit, onSettings: () -> Unit,
-    onSelectProfile: (String) -> Unit, onOpenProfiles: () -> Unit,
-    onScopeUp: () -> Unit, onScopeRoot: () -> Unit, onAllProjects: () -> Unit,
     onUsage: () -> Unit
 ) {
-    var profileMenu by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Проекты") },
-                actions = { TextButton(onClick = onSettings) { Text("Настройки") } }
+                actions = {
+                    IconButton(onClick = onUsage) {
+                        Icon(Icons.Filled.BarChart, contentDescription = "Использование")
+                    }
+                    TextButton(onClick = onSettings) { Text("Настройки") }
+                }
             )
         }
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(Modifier.weight(1f)) {
-                    AssistChip(
-                        onClick = { profileMenu = true },
-                        label = {
-                            Text(
-                                profileName,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Filled.Person,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        trailingIcon = {
-                            Icon(Icons.Filled.ExpandMore, contentDescription = null)
-                        }
-                    )
-                    DropdownMenu(expanded = profileMenu, onDismissRequest = { profileMenu = false }) {
-                        profiles.forEach { p ->
-                            DropdownMenuItem(
-                                text = {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (p.id == activeProfileId) {
-                                            Icon(
-                                                Icons.Filled.Check,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Spacer(Modifier.size(6.dp))
-                                        }
-                                        Column {
-                                            Text(p.name)
-                                            if (p.root.isNotBlank()) {
-                                                Text(
-                                                    p.root,
-                                                    fontSize = 10.sp,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-                                    }
-                                },
-                                onClick = {
-                                    profileMenu = false
-                                    onSelectProfile(p.id)
-                                }
-                            )
-                        }
-                        if (profiles.isEmpty()) {
-                            DropdownMenuItem(
-                                text = { Text("Профили не настроены") },
-                                onClick = {
-                                    profileMenu = false
-                                    onOpenProfiles()
-                                }
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (activeProfileId.isBlank()) {
-                                        Icon(
-                                            Icons.Filled.Check,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.size(6.dp))
-                                    }
-                                    Text("Все проекты")
-                                }
-                            },
-                            onClick = {
-                                profileMenu = false
-                                onAllProjects()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Использование профиля") },
-                            onClick = {
-                                profileMenu = false
-                                onUsage()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Настроить профили") },
-                            onClick = {
-                                profileMenu = false
-                                onOpenProfiles()
-                            }
-                        )
-                    }
-                }
-                if (activeProfileId.isNotBlank()) {
-                    if (scopePath.isNotBlank()) {
-                        IconButton(
-                            onClick = onScopeUp,
-                            enabled = scopePath.trimEnd('/').isNotBlank()
-                        ) {
-                            Icon(Icons.Filled.ArrowUpward, contentDescription = "На уровень выше")
-                        }
-                    }
-                    TextButton(onClick = onScopeRoot) { Text("Профиль") }
-                }
-                IconButton(onClick = onUsage) {
-                    Icon(Icons.Filled.BarChart, contentDescription = "Использование профиля")
-                }
-            }
-            Text(
-                if (scopePath.isBlank()) "Все проекты" else scopePath,
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
             Button(onClick = onNew, enabled = !busy, modifier = Modifier.fillMaxWidth().padding(16.dp)) {
                 Text("+ Новый проект")
             }
@@ -3730,7 +3106,7 @@ private fun ChatScreen(
     recording: Boolean, recordSeconds: Int, transcribing: Boolean,
     onMic: () -> Unit,
     connectionKind: String,
-    profileName: String,
+    agents: List<String>, agent: String, onSelectAgent: (String) -> Unit,
     sessionId: String,
     historyLoading: Boolean,
     historyHasMore: Boolean,
@@ -3991,25 +3367,19 @@ private fun ChatScreen(
                     Modifier.fillMaxWidth().padding(end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        ConnectionBadge(connectionKind)
-                        if (profileName.isNotBlank()) {
-                            Spacer(Modifier.size(6.dp))
-                            Icon(
-                                Icons.Filled.Person,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(Modifier.size(2.dp))
-                            Text(
-                                profileName,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
+                    ConnectionBadge(connectionKind)
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            agents.ifEmpty { listOf(agent) }.forEach { name ->
+                                FilterChip(
+                                    selected = name == agent,
+                                    onClick = { onSelectAgent(name) },
+                                    label = { Text(name, fontSize = 12.sp, maxLines = 1) }
+                                )
+                            }
                         }
                     }
                     Box {

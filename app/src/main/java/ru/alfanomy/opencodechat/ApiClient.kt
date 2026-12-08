@@ -219,56 +219,6 @@ class ApiClient(
         return out
     }
 
-    /**
-     * Профили веб-интерфейса (~/caddy/oc-profiles.json) — общий список
-     * для веба и приложения. Запросы идут на публичный адрес прокси,
-     * потому что /profiles/api есть только там.
-     */
-    fun listProfiles(): List<Profile> {
-        val o = JSONObject(request("/profiles/api", "GET"))
-        val arr = o.optJSONArray("profiles") ?: return emptyList()
-        val out = ArrayList<Profile>()
-        for (i in 0 until arr.length()) {
-            val p = arr.getJSONObject(i)
-            val id = p.optString("id")
-            val name = p.optString("name")
-            if (id.isBlank() || name.isBlank()) continue
-            out.add(Profile(id, name, p.optString("root")))
-        }
-        return out
-    }
-
-    fun saveProfile(name: String, root: String, id: String? = null): Profile {
-        val profile = JSONObject()
-            .put("name", name.trim())
-            .put("root", root.trim())
-        if (!id.isNullOrBlank()) profile.put("id", id)
-        val body = JSONObject()
-            .put("action", "save")
-            .put("profile", profile)
-            // Не затирать модель, если она задана в вебе.
-            .put("keepModel", true)
-        val o = JSONObject(request("/profiles/api", "POST", body))
-        val newId = o.optString("id")
-        val arr = o.optJSONArray("profiles")
-        if (arr != null) {
-            for (i in 0 until arr.length()) {
-                val p = arr.getJSONObject(i)
-                if (p.optString("id") == newId) {
-                    return Profile(newId, p.optString("name"), p.optString("root"))
-                }
-            }
-        }
-        return Profile(newId, name.trim(), root.trim().trimEnd('/'))
-    }
-
-    fun deleteProfile(id: String) {
-        request(
-            "/profiles/api", "POST",
-            JSONObject().put("action", "delete").put("id", id)
-        )
-    }
-
     fun listSessionDirectories(): List<String> {
         val dirs = LinkedHashSet<String>()
         val o = runCatching { JSONObject(request("/api/session?limit=200", "GET")) }.getOrNull() ?: return emptyList()
