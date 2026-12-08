@@ -3119,6 +3119,7 @@ private fun ChatScreen(
     val currentModelName = models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.name
         ?: prettyModel(modelId)
     var variantMenu by remember { mutableStateOf(false) }
+    var agentMenu by remember { mutableStateOf(false) }
     var sessionMenu by remember { mutableStateOf(false) }
     var addMenu by remember { mutableStateOf(false) }
     val currentVariants = models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.variants ?: emptyList()
@@ -3369,16 +3370,30 @@ private fun ChatScreen(
                 ) {
                     ConnectionBadge(connectionKind)
                     Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            agents.ifEmpty { listOf(agent) }.forEach { name ->
-                                FilterChip(
-                                    selected = name == agent,
-                                    onClick = { onSelectAgent(name) },
-                                    label = { Text(name, fontSize = 12.sp, maxLines = 1) }
+                        Box {
+                            TextButton(onClick = { agentMenu = true }) {
+                                Text(
+                                    agent,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                Icon(
+                                    Icons.Filled.ExpandMore,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            DropdownMenu(expanded = agentMenu, onDismissRequest = { agentMenu = false }) {
+                                agents.ifEmpty { listOf(agent) }.forEach { name ->
+                                    DropdownMenuItem(
+                                        text = { Text(name, fontSize = 13.sp) },
+                                        onClick = {
+                                            agentMenu = false
+                                            onSelectAgent(name)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
