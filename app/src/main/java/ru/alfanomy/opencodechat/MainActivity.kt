@@ -98,7 +98,6 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -431,7 +430,6 @@ private fun App() {
     var speechUrl by remember { mutableStateOf(prefs.speechUrl) }
     var defaultRoot by remember { mutableStateOf(prefs.defaultRoot) }
     var activeBaseUrl by remember { mutableStateOf(prefs.activeBaseUrl) }
-    var activeKind by remember { mutableStateOf(prefs.activeKind) }
     var user by remember { mutableStateOf(prefs.user) }
     var password by remember { mutableStateOf(prefs.password) }
     var themeMode by remember { mutableStateOf(prefs.themeMode) }
@@ -616,7 +614,6 @@ private fun App() {
             else -> "public"
         }
         prefs.activeKind = kind
-        activeKind = kind
         prefs.activeSpeechUrl =
             if (prefs.speechUrl.isNotBlank()) prefs.speechUrl.trim()
             else speechUrlFor(chosen)
@@ -1820,7 +1817,6 @@ private fun App() {
                     commands = commands,
                     recording = recording, recordSeconds = recordSeconds, transcribing = transcribing,
                     onMic = { onMicTap() },
-                    connectionKind = activeKind,
                     agents = agents, agent = agent,
                     onSelectAgent = { agent = it; prefs.agent = it },
                     sessionId = current?.id.orEmpty(),
@@ -3376,7 +3372,6 @@ private fun ChatScreen(
     onAttach: (Uri) -> Unit, onRemoveAttachment: (Int) -> Unit,
     recording: Boolean, recordSeconds: Int, transcribing: Boolean,
     onMic: () -> Unit,
-    connectionKind: String,
     agents: List<String>, agent: String, onSelectAgent: (String) -> Unit,
     sessionId: String,
     historyLoading: Boolean,
@@ -3651,7 +3646,6 @@ private fun ChatScreen(
                     Modifier.fillMaxWidth().padding(end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    ConnectionBadge(connectionKind)
                     Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                         Box {
                             TextButton(onClick = { agentMenu = true }) {
@@ -4355,36 +4349,6 @@ private fun FormDialog(
             TextButton(onClick = onCancel) { Text("Отклонить") }
         }
     )
-}
-
-@Composable
-private fun ConnectionBadge(kind: String) {
-    if (kind.isBlank()) return
-    val ts = kind == "tailscale"
-    val bg = if (ts) MaterialTheme.colorScheme.primaryContainer
-    else MaterialTheme.colorScheme.surfaceVariant
-    val fg = if (ts) MaterialTheme.colorScheme.onPrimaryContainer
-    else MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(bg)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            if (ts) Icons.Filled.VpnLock else Icons.Filled.Language,
-            contentDescription = null,
-            modifier = Modifier.size(14.dp),
-            tint = fg
-        )
-        Spacer(Modifier.size(4.dp))
-        Text(
-            if (ts) "Tailscale" else "Интернет",
-            fontSize = 11.sp,
-            color = fg
-        )
-    }
 }
 
 @Composable
