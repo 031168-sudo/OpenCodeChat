@@ -10,6 +10,16 @@ import java.net.URLEncoder
 
 data class ChatSession(val id: String, val title: String, val directory: String)
 
+data class SearchHit(
+    val messageId: String,
+    val sessionId: String,
+    val sessionTitle: String,
+    val directory: String,
+    val role: String,
+    val time: Long,
+    val snippet: String
+)
+
 sealed interface Block
 data class TextBlock(val text: String) : Block
 data class ReasoningBlock(val text: String) : Block
@@ -197,6 +207,39 @@ class ApiClient(
     fun health(): String {
         val o = JSONObject(request("/api/info", "GET"))
         return o.optString("version").ifBlank { "ok" }
+    }
+
+    /** Полнотекстовый поиск по сообщениям (серверный FTS-индекс прокси). */
+    fun searchMessages(
+        query: String,
+        sessionId: String? = null,
+        limit: Int = 30
+    ): List<SearchHit> {
+        val q = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        var path = "/api/search?q=$q&limit=" + limit.coerceIn(1, 50)
+        if (!sessionId.isNullOrBlank()) {
+            path += "&session=" + URLEncoder.encode(sessionId, "UTF-8").replace("+", "%20")
+        }
+        val o = JSONObject(request(path, "GET"))
+        val arr = o.optJSONArray("results") ?: return emptyList()
+        val out = ArrayList<SearchHit>()
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            val id = r.optString("messageID")
+            if (id.isBlank()) continue
+            out.add(
+                SearchHit(
+                    messageId = id,
+                    sessionId = r.optString("sessionID"),
+                    sessionTitle = r.optString("sessionTitle"),
+                    directory = r.optString("directory"),
+                    role = r.optString("role"),
+                    time = r.optLong("time"),
+                    snippet = r.optString("snippet")
+                )
+            )
+        }
+        return out
     }
 
     fun listProjects(): List<Project> {

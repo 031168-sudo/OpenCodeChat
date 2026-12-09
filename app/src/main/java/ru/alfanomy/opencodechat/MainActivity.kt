@@ -195,7 +195,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-private enum class Screen { SETTINGS, PROJECTS, SESSIONS, CHAT, FILES }
+private enum class Screen { SETTINGS, PROJECTS, SESSIONS, CHAT, FILES, SEARCH }
 
 private enum class UsagePeriod { DAY, MONTH, ALL, CUSTOM }
 
@@ -419,7 +419,11 @@ private fun App() {
         )
     }
 
-    LaunchedEffect(screen) { prefs.lastScreen = screen.name }
+    LaunchedEffect(screen) {
+        // Экран поиска не сохраняем: после перезапуска возвращаемся туда,
+        // откуда его открыли.
+        if (screen != Screen.SEARCH) prefs.lastScreen = screen.name
+    }
 
     var baseUrl by remember { mutableStateOf(prefs.baseUrl) }
     var tailscaleUrl by remember { mutableStateOf(prefs.tailscaleUrl) }
@@ -491,6 +495,9 @@ private fun App() {
     var projectUsageRequest by remember { mutableStateOf(0) }
     var projectUsageDirectory by remember { mutableStateOf("") }
     var filesReturnScreen by remember { mutableStateOf(Screen.SESSIONS) }
+    var searchSessionId by remember { mutableStateOf<String?>(null) }
+    var searchReturnScreen by remember { mutableStateOf(Screen.SESSIONS) }
+    var pendingJumpMessageId by remember { mutableStateOf<String?>(null) }
     var showMentionPicker by remember { mutableStateOf(false) }
     var pickedMentions by remember { mutableStateOf<List<String>>(emptyList()) }
     val wavRecorder = remember { WavRecorder(context) }
@@ -703,6 +710,33 @@ private fun App() {
             }
             historyLoading = false
         }
+    }
+
+    /** Догружает историю страницами, пока не найдёт сообщение (или кончится история). */
+    suspend fun loadUntilMessage(sessionId: String, messageId: String): Boolean {
+        if (messages.any { it.id == messageId }) return true
+        if (!historyHasMore) return false
+        var cursor = historyCursor
+        var guard = 0
+        while (guard < 30) {
+            val page = withContext(Dispatchers.IO) {
+                runCatching { client().messagePage(sessionId, cursor) }.getOrNull()
+            } ?: break
+            if (current?.id != sessionId) return false
+            val (older, next) = page
+            if (older.isNotEmpty()) {
+                messages = (messages + older)
+                    .distinctBy { it.id }
+                    .sortedBy { it.created }
+            }
+            historyCursor = next
+            historyHasMore = next != null && older.isNotEmpty()
+            if (messages.any { it.id == messageId }) return true
+            if (next == null || older.isEmpty()) break
+            cursor = next
+            guard++
+        }
+        return messages.any { it.id == messageId }
     }
 
     fun mergeHistory(old: List<ChatMessage>, fresh: List<ChatMessage>): List<ChatMessage> {
@@ -941,11 +975,12 @@ private fun App() {
         }
     }
 
-    fun openSession(s: ChatSession) {
+    fun openSession(s: ChatSession, jumpMessageId: String? = null) {
         watchJob.value?.cancel()
         watchJob.value = null
         stopStream()
         current = s
+        pendingJumpMessageId = null
         prefs.lastSessionId = s.id
         prefs.lastSessionTitle = s.title
         screen = Screen.CHAT
@@ -961,7 +996,18 @@ private fun App() {
         historyLoading = false
         liveClear()
         contextUsed = if (prefs.contextSessionId == s.id) prefs.contextUsed else 0L
-        run { messages = withContext(Dispatchers.IO) { client().messages(s.id) } }
+        run {
+            messages = withContext(Dispatchers.IO) { client().messages(s.id) }
+            if (jumpMessageId != null && current?.id == s.id) {
+                val found = loadUntilMessage(s.id, jumpMessageId)
+                if (current?.id == s.id) {
+                    pendingJumpMessageId = if (found) jumpMessageId else null
+                    if (!found) {
+                        status = "Сообщение из поиска не найдено в загруженной истории"
+                    }
+                }
+            }
+        }
         checkPending(s.id)
         refreshContext(s.id)
         scope.launch {
@@ -971,6 +1017,59 @@ private fun App() {
             if (active && current?.id == s.id) {
                 busy = true
                 watchActive(s.id)
+            }
+        }
+    }
+
+    fun openSearch(session: ChatSession?, from: Screen) {
+        searchSessionId = session?.id?.takeIf { it.isNotBlank() }
+        searchReturnScreen = from
+        screen = Screen.SEARCH
+    }
+
+    /** Открыть результат поиска и, если нужно, догрузить историю до сообщения. */
+    fun openSearchHit(hit: SearchHit) {
+        scope.launch {
+            try {
+                val s = ChatSession(
+                    hit.sessionId,
+                    hit.sessionTitle.ifBlank {
+                        hit.directory.trimEnd('/').substringAfterLast('/')
+                            .ifBlank { "Сессия" }
+                    },
+                    hit.directory
+                )
+                val same = current?.id == hit.sessionId
+                if (hit.directory.isNotBlank()) {
+                    directory = hit.directory
+                    prefs.directory = hit.directory
+                }
+                if (!same) {
+                    // openSession сам загрузит историю и перейдёт к сообщению.
+                    openSession(s, hit.messageId)
+                    return@launch
+                }
+
+                screen = Screen.CHAT
+                if (messages.any { it.id == hit.messageId }) {
+                    pendingJumpMessageId = hit.messageId
+                    return@launch
+                }
+                historyLoading = true
+                val found = loadUntilMessage(hit.sessionId, hit.messageId)
+                historyLoading = false
+                if (current?.id != hit.sessionId) return@launch
+                pendingJumpMessageId = if (found) hit.messageId else null
+                if (!found) {
+                    status = "Сообщение из поиска не найдено в загруженной истории"
+                } else if (status.startsWith("Сообщение из поиска")) {
+                    status = ""
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                historyLoading = false
+                status = e.message ?: "Ошибка поиска"
             }
         }
     }
@@ -1687,6 +1786,7 @@ private fun App() {
                     },
                     onReload = { loadProjects() },
                     onUsage = { openAllUsage() },
+                    onSearch = { openSearch(null, Screen.PROJECTS) },
                     onSettings = { settingsFrom = Screen.PROJECTS; screen = Screen.SETTINGS }
                 )
 
@@ -1704,6 +1804,7 @@ private fun App() {
                     },
                     onReload = { loadSessions() },
                     onUsage = { openProjectUsage() },
+                    onSearch = { openSearch(null, Screen.SESSIONS) },
                     onFiles = { filesReturnScreen = Screen.SESSIONS; screen = Screen.FILES },
                     onBack = { stopStream(); screen = Screen.PROJECTS; loadProjects() },
                     onSettings = { settingsFrom = Screen.SESSIONS; screen = Screen.SETTINGS }
@@ -1740,6 +1841,9 @@ private fun App() {
                     onAttach = { uri -> readAttachment(uri) },
                     onRemoveAttachment = { idx -> attachments = attachments.filterIndexed { i, _ -> i != idx } },
                     onOpenFiles = { filesReturnScreen = Screen.CHAT; screen = Screen.FILES },
+                    onSearch = { openSearch(current, Screen.CHAT) },
+                    jumpMessageId = pendingJumpMessageId,
+                    onJumpDone = { pendingJumpMessageId = null },
                     onBack = { stopStream(); screen = Screen.SESSIONS; loadSessions() },
                     onSettings = { stopStream(); settingsFrom = Screen.CHAT; screen = Screen.SETTINGS }
                 )
@@ -1749,6 +1853,14 @@ private fun App() {
                     baseUrl = activeBaseUrl.ifBlank { prefs.baseUrl },
                     user = prefs.user, password = prefs.password,
                     onBack = { screen = filesReturnScreen }
+                )
+
+                Screen.SEARCH -> SearchScreen(
+                    scopeSessionId = searchSessionId,
+                    scopeTitle = if (searchSessionId != null) current?.title.orEmpty() else "",
+                    search = { q, sid -> client().searchMessages(q, sid, 30) },
+                    onBack = { screen = searchReturnScreen },
+                    onOpen = { openSearchHit(it) }
                 )
             }
         }
@@ -2207,13 +2319,16 @@ private fun ProjectAvatar(p: Project) {
 private fun ProjectsScreen(
     projects: List<Project>, busy: Boolean, status: String,
     onOpen: (Project) -> Unit, onNew: () -> Unit, onReload: () -> Unit, onSettings: () -> Unit,
-    onUsage: () -> Unit
+    onUsage: () -> Unit, onSearch: () -> Unit
 ) {
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("Проекты") },
                 actions = {
+                    IconButton(onClick = onSearch) {
+                        Icon(Icons.Filled.Search, contentDescription = "Поиск по чатам")
+                    }
                     IconButton(onClick = onUsage) {
                         Icon(Icons.Filled.BarChart, contentDescription = "Использование")
                     }
@@ -2258,13 +2373,166 @@ private fun ProjectsScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SearchScreen(
+    scopeSessionId: String?,
+    scopeTitle: String,
+    search: suspend (String, String?) -> List<SearchHit>,
+    onBack: () -> Unit,
+    onOpen: (SearchHit) -> Unit
+) {
+    val context = LocalContext.current
+    var query by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    val dateFormat = remember { DateFormat.getDateFormat(context) }
+
+    LaunchedEffect(query, scopeSessionId) {
+        val q = query.trim()
+        if (q.isBlank()) {
+            results = emptyList()
+            loading = false
+            error = ""
+            return@LaunchedEffect
+        }
+        loading = true
+        error = ""
+        delay(300)
+        try {
+            val found = withContext(Dispatchers.IO) { search(q, scopeSessionId) }
+            if (query.trim() == q) {
+                results = found
+                error = ""
+                loading = false
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (query.trim() == q) {
+                val message = e.message ?: "Ошибка поиска"
+                error = when {
+                    message.contains("HTTP 404") ||
+                        message.contains("JSONObject") -> "На этом сервере поиск недоступен"
+                    message.contains("HTTP 503") -> "Поиск временно недоступен"
+                    else -> message
+                }
+                results = emptyList()
+                loading = false
+            }
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(if (scopeSessionId == null) "Поиск по чатам" else "Поиск в сессии")
+                        if (scopeTitle.isNotBlank()) {
+                            Text(
+                                scopeTitle,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                },
+                navigationIcon = { TextButton(onClick = onBack) { Text("← Назад") } }
+            )
+        }
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                placeholder = {
+                    Text(if (scopeSessionId == null) "Слово или начало слова" else "Поиск в этой сессии")
+                },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                singleLine = true
+            )
+            if (query.isBlank()) {
+                Text(
+                    "Введите слово или начало слова",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+            if (loading) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 12.dp))
+            }
+            if (error.isNotBlank()) {
+                Text(
+                    error,
+                    color = MaterialTheme.colorScheme.error,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                )
+            }
+            if (!loading && error.isBlank() && query.trim().isNotBlank() && results.isEmpty()) {
+                Text(
+                    "Ничего не найдено",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+            LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+                items(results, key = { it.sessionId + "/" + it.messageId }) { hit ->
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpen(hit) }
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (hit.role == "user") "Вы" else "Ассистент",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.weight(1f))
+                            if (hit.time > 0) {
+                                Text(
+                                    dateFormat.format(Date(hit.time)),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (scopeSessionId == null) {
+                            Text(
+                                hit.sessionTitle.ifBlank {
+                                    hit.directory.trimEnd('/').substringAfterLast('/')
+                                        .ifBlank { "Без названия" }
+                                },
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        MarkdownView(hit.snippet, MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SessionsScreen(
     title: String, subtitle: String,
     sessions: List<ChatSession>, busy: Boolean, status: String,
     onOpen: (ChatSession) -> Unit, onNew: () -> Unit, onReload: () -> Unit,
-    onUsage: () -> Unit, onFiles: () -> Unit,
+    onUsage: () -> Unit, onSearch: () -> Unit, onFiles: () -> Unit,
     onBack: () -> Unit, onSettings: () -> Unit
 ) {
     Scaffold(
@@ -2278,6 +2546,9 @@ private fun SessionsScreen(
                 },
                 navigationIcon = { TextButton(onClick = onBack) { Text("← Проекты") } },
                 actions = {
+                    IconButton(onClick = onSearch) {
+                        Icon(Icons.Filled.Search, contentDescription = "Поиск по чатам")
+                    }
                     IconButton(onClick = onFiles) { Icon(Icons.Filled.Folder, contentDescription = "Файлы проекта") }
                     IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, contentDescription = "Настройки") }
                 }
@@ -3113,6 +3384,9 @@ private fun ChatScreen(
     onLoadOlder: () -> Unit,
     onRevertMessage: (String) -> Unit,
     onOpenFiles: () -> Unit,
+    onSearch: () -> Unit,
+    jumpMessageId: String?,
+    onJumpDone: () -> Unit,
     onBack: () -> Unit, onSettings: () -> Unit
 ) {
     val context = LocalContext.current
@@ -3313,6 +3587,15 @@ private fun ChatScreen(
         if (index >= 0) listState.scrollToItem(index, anchor.second)
         pendingAnchor = null
     }
+    // Переход к сообщению из результатов поиска.
+    LaunchedEffect(jumpMessageId, messages, historyLoading) {
+        val target = jumpMessageId ?: return@LaunchedEffect
+        val index = messages.indexOfFirst { it.id == target }
+        if (index >= 0) {
+            listState.scrollToItem(index + if (historyLoading) 1 else 0)
+            onJumpDone()
+        }
+    }
     LaunchedEffect(listState, sessionId, messages.size, historyLoading, historyHasMore) {
         snapshotFlow {
             listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
@@ -3416,6 +3699,9 @@ private fun ChatScreen(
                         }
                     }
                     ContextRing(contextUsed, contextLimit, contextFraction)
+                    IconButton(onClick = onSearch) {
+                        Icon(Icons.Filled.Search, contentDescription = "Поиск в сессии")
+                    }
                     Box {
                         IconButton(onClick = { sessionMenu = true }) {
                             Icon(Icons.Filled.MoreVert, contentDescription = "Меню сессии")
