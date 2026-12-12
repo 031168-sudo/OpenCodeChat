@@ -111,6 +111,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -143,7 +144,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -175,8 +175,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.Calendar
@@ -2795,6 +2793,23 @@ private fun FilesScreen(
         }
     }
 
+    // Редактор — обычный экран, а не Dialog: полноэкранное диалоговое окно
+    // (usePlatformDefaultWidth = false) на части устройств открывалось пустым,
+    // только с затемнённым фоном.
+    if (editTarget != null) {
+        FileEditorScreen(
+            name = editTarget!!.path,
+            text = editText,
+            dirty = editText != editOriginal,
+            saving = editSaving,
+            error = editError,
+            onTextChange = { editText = it },
+            onSave = { saveEditor() },
+            onCancel = { editTarget = null }
+        )
+        return
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -2980,19 +2995,6 @@ private fun FilesScreen(
         )
     }
 
-    if (editTarget != null) {
-        FileEditorDialog(
-            name = editTarget!!.path,
-            text = editText,
-            dirty = editText != editOriginal,
-            saving = editSaving,
-            error = editError,
-            onTextChange = { editText = it },
-            onSave = { saveEditor() },
-            onCancel = { editTarget = null }
-        )
-    }
-
     if (deleteTarget != null) {
         val target = deleteTarget!!
         val isDir = target.type == "directory"
@@ -3174,66 +3176,72 @@ private fun FilePreviewDialog(
     )
 }
 
-/** Полноэкранный текстовый редактор для файлов проекта. */
+/**
+ * Полноэкранный текстовый редактор для файлов проекта. Это обычный экран
+ * внутри приложения, а не Dialog: полноэкранное диалоговое окно
+ * (usePlatformDefaultWidth = false) на части устройств открывалось пустым.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FileEditorDialog(
+private fun FileEditorScreen(
     name: String, text: String, dirty: Boolean, saving: Boolean, error: String,
     onTextChange: (String) -> Unit, onSave: () -> Unit, onCancel: () -> Unit
 ) {
-    Dialog(
-        onDismissRequest = { if (!saving) onCancel() },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(Modifier.fillMaxSize()) {
-            Scaffold(
-                topBar = {
-                    TopAppBar(
-                        title = {
-                            Column {
-                                Text(
-                                    name.trimEnd('/').substringAfterLast('/'),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = 15.sp
-                                )
-                                Text(
-                                    if (error.isNotBlank()) error else if (dirty) "Изменено" else name,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = 11.sp,
-                                    color = if (error.isNotBlank()) MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        navigationIcon = {
-                            TextButton(onClick = onCancel, enabled = !saving) { Text("← Отмена") }
-                        },
-                        actions = {
-                            TextButton(onClick = onSave, enabled = dirty && !saving) {
-                                Text(if (saving) "Сохраняю…" else "Сохранить")
-                            }
-                        }
-                    )
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(
+                            name.trimEnd('/').substringAfterLast('/'),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 15.sp
+                        )
+                        Text(
+                            if (error.isNotBlank()) error else if (dirty) "Изменено" else name,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 11.sp,
+                            color = if (error.isNotBlank()) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                navigationIcon = {
+                    TextButton(onClick = onCancel, enabled = !saving) { Text("← Отмена") }
+                },
+                actions = {
+                    TextButton(onClick = onSave, enabled = dirty && !saving) {
+                        Text(if (saving) "Сохраняю…" else "Сохранить")
+                    }
                 }
-            ) { pad ->
-                BasicTextField(
-                    value = text,
-                    onValueChange = onTextChange,
-                    textStyle = LocalTextStyle.current.copy(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier
-                        .padding(pad)
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                )
-            }
+            )
         }
+    ) { pad ->
+        OutlinedTextField(
+            value = text,
+            onValueChange = onTextChange,
+            modifier = Modifier
+                .padding(pad)
+                .fillMaxSize()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            textStyle = LocalTextStyle.current.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp
+            ),
+            singleLine = false,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                focusedContainerColor = MaterialTheme.colorScheme.surface,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                disabledContainerColor = MaterialTheme.colorScheme.surface,
+                cursorColor = MaterialTheme.colorScheme.primary,
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outline
+            )
+        )
     }
 }
 
