@@ -46,6 +46,10 @@ data class Project(
     val iconUrl: String? = null,
     val updated: Long = 0L
 )
+const val AUTO_PROVIDER_ID = "auto"
+const val AUTO_MODEL_ID = "auto-deepseek-flash"
+const val AUTO_DISPLAY_NAME = "Авто!"
+
 data class ModelInfo(
     val providerId: String,
     val providerName: String,
@@ -54,6 +58,16 @@ data class ModelInfo(
     val variants: List<String> = emptyList(),
     val free: Boolean = false,
     val contextLimit: Long = 0
+)
+
+val AUTO_MODEL_INFO = ModelInfo(
+    providerId = AUTO_PROVIDER_ID,
+    providerName = "Авто",
+    modelId = AUTO_MODEL_ID,
+    name = AUTO_DISPLAY_NAME,
+    variants = emptyList(),
+    free = false,
+    contextLimit = 0
 )
 data class CommandInfo(val name: String, val description: String)
 data class Attachment(val name: String, val mime: String, val data: String)
@@ -117,6 +131,25 @@ class EventStream(conn: HttpURLConnection) : AutoCloseable {
     }
 }
 
+class ApiException(val code: Int, val body: String) :
+    RuntimeException("HTTP $code: ${body.take(300)}")
+
+fun parseErrorObject(text: String): JSONObject? {
+    val o = runCatching { JSONObject(text) }.getOrNull() ?: return null
+    val inner = o.optJSONObject("error") ?: o.optJSONObject("data")
+    return if (inner != null && o.optString("type").isBlank() && o.optString("message").isBlank()) inner else o
+}
+
+data class StructuredErrorInfo(
+    val message: String,
+    val type: String,
+    val reason: String,
+    val status: Int,
+    val retryAfterMs: Long,
+    val responseBody: String,
+    val display: String
+)
+
 fun structuredErrorText(err: JSONObject?): String {
     if (err == null) return ""
     val msg = err.optString("message").trim()
@@ -129,6 +162,91 @@ fun structuredErrorText(err: JSONObject?): String {
         status > 0 -> "Ошибка $status"
         else -> ""
     }
+}
+
+private fun parseRetryAfterMs(text: String): Long {
+    if (text.isBlank()) return 0L
+    val t = text.lowercase()
+    Regex("""retryafterms"?\s*[:=]\s*(\d+)""").find(t)?.groupValues?.getOrNull(1)
+        ?.toLongOrNull()?.let { if (it > 0L) return it }
+    Regex("""retry[_-]?after"?\s*[:=]\s*"?(\d+(?:\.\d+)?)""").find(t)?.groupValues?.getOrNull(1)
+        ?.toDoubleOrNull()?.let { if (it > 0.0) return (it * 1000.0).toLong() }
+    val waitRe = Regex(
+        """(?:try again|retry)\s+(?:in|after)\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b"""
+    )
+    waitRe.find(t)?.let { m ->
+        val n = m.groupValues.getOrNull(1)?.toLongOrNull()
+        if (n != null && n > 0L) {
+            val unit = m.groupValues.getOrNull(2).orEmpty()
+            val mult = when {
+                unit.startsWith("h") -> 3_600_000L
+                unit.startsWith("m") -> 60_000L
+                else -> 1_000L
+            }
+            return n * mult
+        }
+    }
+    return 0L
+}
+
+fun structuredErrorInfo(err: JSONObject?): StructuredErrorInfo? {
+    if (err == null) return null
+    val msg = err.optString("message").trim()
+    val type = err.optString("type").trim()
+    val reason = err.optString("reason").trim()
+    val status = err.optInt("status", 0)
+    val body = err.optJSONObject("response")?.optString("body").orEmpty()
+    var retry = err.optLong("retryAfterMs", 0L)
+    if (retry <= 0L) retry = parseRetryAfterMs(body)
+    if (retry <= 0L) retry = parseRetryAfterMs(msg)
+    return StructuredErrorInfo(
+        message = msg,
+        type = type,
+        reason = reason,
+        status = status,
+        retryAfterMs = retry,
+        responseBody = body,
+        display = structuredErrorText(err)
+    )
+}
+
+fun isLimitErrorText(text: String): Boolean {
+    if (text.isBlank()) return false
+    val t = text.lowercase()
+    if (Regex("""\b429\b""").containsMatchIn(t)) return true
+    if (t.contains("context") &&
+        (t.contains("length") || t.contains("token") || t.contains("window"))
+    ) return false
+    val patterns = listOf(
+        "rate limit", "rate_limit", "ratelimit", "too many requests",
+        "quota", "usage limit", "limit exceeded", "limit reached",
+        "free limit", "free_limit", "free-limit", "freelimit", "free usage", "free tier",
+        "daily limit", "hourly limit", "weekly limit", "monthly limit",
+        "request limit", "requests limit", "exceeded your", "exceeded the",
+        "insufficient quota", "insufficient funds", "insufficient balance",
+        "insufficient credits", "out of credits",
+        "лимит", "превышен", "слишком много запросов", "квота"
+    )
+    return patterns.any { t.contains(it) }
+}
+
+fun isLimitErrorInfo(info: StructuredErrorInfo?): Boolean {
+    if (info == null) return false
+    if (info.status == 429) return true
+    if (info.reason.equals("rate_limit", true)) return true
+    val lowType = info.type.lowercase()
+    if (!lowType.contains("context") &&
+        (lowType.contains("ratelimit") || lowType.contains("rate_limit") ||
+            lowType.contains("free-limit") || lowType.contains("free_limit") ||
+            lowType.contains("freelimit") ||
+            lowType.contains("quota") || lowType.contains("usagelimit") ||
+            lowType.contains("usage_limit") || lowType.contains("limit"))
+    ) return true
+    val hay = (info.message + "\n" + info.responseBody).lowercase()
+    if (hay.contains("context") &&
+        (hay.contains("length") || hay.contains("token") || hay.contains("window"))
+    ) return false
+    return isLimitErrorText(hay)
 }
 
 fun parseToolBlock(p: JSONObject): ToolBlock {
@@ -200,7 +318,7 @@ class ApiClient(
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-        if (code !in 200..299) throw RuntimeException("HTTP $code: ${text.take(300)}")
+        if (code !in 200..299) throw ApiException(code, text)
         return text
     }
 
@@ -622,7 +740,7 @@ class ApiClient(
         sessionId: String, text: String, files: List<Attachment>,
         providerId: String, modelId: String, variant: String?, agent: String?,
         mentions: List<MentionFile> = emptyList()
-    ) {
+    ): String {
         val modelRef = JSONObject().put("id", modelId).put("providerID", providerId)
         if (!variant.isNullOrBlank() && variant != "default") modelRef.put("variant", variant)
         runCatching { request("/api/session/$sessionId/model", "POST", JSONObject().put("model", modelRef)) }
@@ -653,7 +771,10 @@ class ApiClient(
             }
             body.put("files", arr)
         }
-        request("/api/session/$sessionId/prompt", "POST", body)
+        val resp = request("/api/session/$sessionId/prompt", "POST", body)
+        return runCatching {
+            JSONObject(resp).optJSONObject("data")?.optString("id").orEmpty()
+        }.getOrDefault("")
     }
 
     fun transcribe(wav: ByteArray): String {

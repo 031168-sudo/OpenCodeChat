@@ -245,6 +245,94 @@ private fun fmtDay(ms: Long): String =
 
 private enum class SessionAction { RENAME, UNDO, COMPACT, FORK, BACKGROUND, CHANGES, USAGE, EXPORT, DELETE }
 
+private data class AutoPrompt(
+    val sessionId: String,
+    val text: String,
+    val files: List<Attachment>,
+    val mentions: List<MentionFile>,
+    val agent: String,
+    val variant: String,
+    val userMessageId: String,
+    val commandName: String = "",
+    val commandText: String = "",
+    val afterMessageId: String = ""
+)
+
+private fun findUserMessageAfter(list: List<ChatMessage>, afterId: String): String {
+    if (afterId.isNotBlank()) {
+        val idx = list.indexOfFirst { it.id == afterId }
+        if (idx >= 0) {
+            return list.subList(idx + 1, list.size)
+                .firstOrNull { it.role == "user" && !it.id.startsWith("local-") }?.id.orEmpty()
+        }
+    }
+    return list.lastOrNull { it.role == "user" && !it.id.startsWith("local-") }?.id.orEmpty()
+}
+
+private data class AutoTarget(val free: ModelInfo?, val paid: ModelInfo?)
+private data class AutoChoice(val model: ModelInfo, val free: Boolean)
+
+private val AUTO_FREE_FALLBACK = ModelInfo(
+    providerId = "opencode",
+    providerName = "OpenCode",
+    modelId = "deepseek-v4.1-flash-free",
+    name = "DeepSeek V4.1 Flash 1214 Free",
+    variants = listOf("low", "high", "max"),
+    free = true,
+    contextLimit = 200_000L
+)
+private val AUTO_PAID_FALLBACK = ModelInfo(
+    providerId = "deepseek",
+    providerName = "DeepSeek",
+    modelId = "deepseek-flash",
+    name = "DeepSeek V4.1 Flash 1214",
+    variants = listOf("low", "high", "max"),
+    free = false,
+    contextLimit = 1_048_576L
+)
+
+private fun autoTargets(models: List<ModelInfo>): AutoTarget {
+    if (models.isEmpty()) return AutoTarget(AUTO_FREE_FALLBACK, AUTO_PAID_FALLBACK)
+    val free = models.firstOrNull { it.providerId == "opencode" && it.modelId == "deepseek-v4.1-flash-free" }
+        ?: models.firstOrNull { m ->
+            val s = (m.modelId + " " + m.name).lowercase()
+            m.providerId == "opencode" && m.free && s.contains("deepseek") && s.contains("flash")
+        }
+        ?: models.firstOrNull { m ->
+            val s = (m.modelId + " " + m.name).lowercase()
+            m.free && s.contains("deepseek") && s.contains("flash")
+        }
+    val paid = models.firstOrNull { it.providerId == "deepseek" && it.modelId == "deepseek-flash" }
+        ?: models.firstOrNull { m ->
+            m.providerId == "deepseek" && !m.free &&
+                (m.modelId + " " + m.name).lowercase().contains("flash")
+        }
+        ?: models.firstOrNull { it.providerId == "deepseek" && !it.free }
+    return AutoTarget(free, paid)
+}
+
+private fun autoChoice(
+    models: List<ModelInfo>,
+    blockedUntil: Long,
+    now: Long = System.currentTimeMillis()
+): AutoChoice? {
+    val t = autoTargets(models)
+    val free = t.free
+    val paid = t.paid
+    return when {
+        free != null && now >= blockedUntil -> AutoChoice(free, true)
+        paid != null -> AutoChoice(paid, false)
+        free != null -> AutoChoice(free, true)
+        else -> null
+    }
+}
+
+private fun variantForModel(pref: String, model: ModelInfo?): String? {
+    if (pref.isBlank() || pref == "default" || pref == "none") return null
+    if (model != null && model.variants.isNotEmpty() && pref !in model.variants) return null
+    return pref
+}
+
 class MainActivity : ComponentActivity() {
     var resumeHandler: (() -> Unit)? = null
 
@@ -466,6 +554,18 @@ private fun App() {
     var models by remember { mutableStateOf<List<ModelInfo>>(emptyList()) }
     var providerId by remember { mutableStateOf(prefs.providerId) }
     var modelId by remember { mutableStateOf(prefs.modelId) }
+    var autoBlockedUntil by remember { mutableStateOf(prefs.autoFreeBlockedUntil) }
+    var autoNow by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(providerId, autoBlockedUntil) {
+        autoNow = System.currentTimeMillis()
+        if (providerId == AUTO_PROVIDER_ID) {
+            while (autoBlockedUntil > System.currentTimeMillis()) {
+                val left = autoBlockedUntil - System.currentTimeMillis()
+                delay(left.coerceIn(1_000L, 15_000L))
+                autoNow = System.currentTimeMillis()
+            }
+        }
+    }
     var agents by remember { mutableStateOf<List<String>>(emptyList()) }
     var agent by remember { mutableStateOf(prefs.agent) }
     var variant by remember { mutableStateOf(prefs.variant) }
@@ -781,7 +881,16 @@ private fun App() {
      */
     fun ensureModelAvailable(list: List<ModelInfo>) {
         if (list.isEmpty()) return
-        if (list.any { it.providerId == providerId && it.modelId == modelId }) return
+        if (providerId == AUTO_PROVIDER_ID) {
+            val t = autoTargets(list)
+            if (t.free != null || t.paid != null) {
+                if (modelId != AUTO_MODEL_ID) {
+                    modelId = AUTO_MODEL_ID
+                    prefs.modelId = AUTO_MODEL_ID
+                }
+                return
+            }
+        } else if (list.any { it.providerId == providerId && it.modelId == modelId }) return
         val pick = list.firstOrNull { it.providerId == "opencode" } ?: list.first()
         providerId = pick.providerId
         modelId = pick.modelId
@@ -791,6 +900,29 @@ private fun App() {
             variant = ""
             prefs.variant = ""
         }
+    }
+
+    fun markAutoFreeSuccess() {
+        if (prefs.autoFreeStrikes != 0) prefs.autoFreeStrikes = 0
+        if (prefs.autoFreeBlockedUntil != 0L) prefs.autoFreeBlockedUntil = 0L
+        if (autoBlockedUntil != 0L) autoBlockedUntil = 0L
+    }
+
+    fun markAutoFreeLimited(err: JSONObject?) {
+        val info = structuredErrorInfo(err)
+        val retryMs = info?.retryAfterMs ?: 0L
+        val strikes = (prefs.autoFreeStrikes + 1).coerceAtMost(10)
+        prefs.autoFreeStrikes = strikes
+        val backoff = minOf(
+            5L * 60_000L * (1L shl minOf(strikes - 1, 4)),
+            60L * 60_000L
+        )
+        val wait = if (retryMs > 0L) {
+            retryMs.coerceIn(15_000L, 7L * 24 * 60 * 60 * 1000)
+        } else backoff
+        val until = System.currentTimeMillis() + wait
+        autoBlockedUntil = until
+        prefs.autoFreeBlockedUntil = until
     }
 
     /** Список моделей с повторами: сервер отдаёт 503, когда не смог обновить
@@ -954,6 +1086,8 @@ private fun App() {
                 }
                 return@launch
             }
+            // Отправка/авто-переключение ещё идёт, стрим откроется следом.
+            if (busy) return@launch
             if (active == true) {
                 busy = true
                 watchActive(sessionId)
@@ -1099,9 +1233,15 @@ private fun App() {
         }
     }
 
-    fun streamSession(sessionId: String) {
+    fun streamSession(
+        sessionId: String,
+        autoUsedFree: Boolean = false,
+        autoPrompt: AutoPrompt? = null,
+        initialStream: EventStream? = null,
+        onAutoLimit: (suspend (AutoPrompt, JSONObject?, String) -> Unit)? = null
+    ) {
         scope.launch(Dispatchers.IO) {
-            val s = runCatching { client().openEventStream() }.getOrNull()
+            val s = initialStream ?: runCatching { client().openEventStream() }.getOrNull()
             if (s == null) {
                 withContext(Dispatchers.Main) {
                     val fresh = withContext(Dispatchers.IO) { client().recentMessages(sessionId) }
@@ -1112,6 +1252,7 @@ private fun App() {
             }
             streamRef.value = s
             var execError = ""
+            var limitErr: JSONObject? = null
             try {
                 while (true) {
                     val line = s.reader.readLine() ?: break
@@ -1163,18 +1304,40 @@ private fun App() {
                             }
                         }
                         "session.step.failed" -> {
-                            val errText = structuredErrorText(d.optJSONObject("error"))
-                            if (errText.isNotBlank()) {
-                                val key = "e-" + d.optString("assistantMessageID")
-                                withContext(Dispatchers.Main) { liveUpsert(key, ErrorBlock(errText)) }
+                            val errObj = d.optJSONObject("error")
+                            if (autoUsedFree && autoPrompt != null && onAutoLimit != null &&
+                                isLimitErrorInfo(structuredErrorInfo(errObj))
+                            ) {
+                                limitErr = errObj
+                            } else {
+                                val errText = structuredErrorText(errObj)
+                                if (errText.isNotBlank()) {
+                                    val key = "e-" + d.optString("assistantMessageID")
+                                    withContext(Dispatchers.Main) { liveUpsert(key, ErrorBlock(errText)) }
+                                }
                             }
                         }
                         "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted" -> {
-                            execError = structuredErrorText(d.optJSONObject("error"))
-                            withContext(Dispatchers.Main) {
-                                liveClear()
-                                val fresh = withContext(Dispatchers.IO) { client().recentMessages(sessionId) }
-                                messages = mergeHistory(messages, fresh)
+                            val errObj = d.optJSONObject("error")
+                            val retryLimit = type == "session.execution.failed" &&
+                                autoUsedFree && autoPrompt != null && onAutoLimit != null &&
+                                (limitErr != null || isLimitErrorInfo(structuredErrorInfo(errObj)))
+                            if (type == "session.execution.succeeded") {
+                                limitErr = null
+                                if (autoUsedFree) {
+                                    withContext(Dispatchers.Main) { markAutoFreeSuccess() }
+                                }
+                            }
+                            if (type == "session.execution.interrupted") limitErr = null
+                            if (retryLimit) {
+                                if (limitErr == null) limitErr = errObj
+                            } else {
+                                execError = structuredErrorText(errObj)
+                                withContext(Dispatchers.Main) {
+                                    liveClear()
+                                    val fresh = withContext(Dispatchers.IO) { client().recentMessages(sessionId) }
+                                    messages = mergeHistory(messages, fresh)
+                                }
                             }
                             break
                         }
@@ -1187,24 +1350,167 @@ private fun App() {
                 withContext(Dispatchers.Main) { if (busy && status.isBlank()) status = e.message ?: "Ошибка стрима" }
             } finally {
                 stopStream()
+            }
+            val errForRetry = limitErr
+            if (errForRetry != null && autoUsedFree) {
+                val promptForRetry = autoPrompt
+                val limitCallback = onAutoLimit
+                if (promptForRetry != null && limitCallback != null) {
+                    withContext(Dispatchers.Main) { liveClear() }
+                    limitCallback(promptForRetry, errForRetry, promptForRetry.userMessageId)
+                    return@launch
+                }
+            }
+            withContext(Dispatchers.Main) {
+                liveClear()
+                val loaded = withContext(Dispatchers.IO) { client().recentMessages(sessionId) }
+                val merged = mergeHistory(messages, loaded)
+                messages = if (execError.isNotBlank() && merged.none { m ->
+                        m.blocks.any { it is ErrorBlock && it.text == execError }
+                    }) {
+                    merged + ChatMessage(
+                        "err-" + sessionId, "assistant", listOf(ErrorBlock(execError)),
+                        created = System.currentTimeMillis()
+                    )
+                } else merged
+                busy = false
+            }
+            checkPending(sessionId)
+            refreshContext(sessionId)
+        }
+    }
+
+    suspend fun retryAutoWithPaid(
+        p: AutoPrompt,
+        err: JSONObject?,
+        failedUserId: String,
+        fallbackError: String = ""
+    ) {
+        val stillActive = withContext(Dispatchers.Main) {
+            markAutoFreeLimited(err)
+            current?.id == p.sessionId && busy
+        }
+        if (!stillActive) {
+            withContext(Dispatchers.Main) { busy = false }
+            return
+        }
+        val paidChoice = withContext(Dispatchers.Main) {
+            val c = autoChoice(models, autoBlockedUntil)
+            if (c != null && !c.free) c else null
+        }
+        if (paidChoice == null) {
+            val fresh = withContext(Dispatchers.IO) {
+                runCatching { client().recentMessages(p.sessionId) }.getOrNull()
+            }
+            withContext(Dispatchers.Main) {
+                liveClear()
+                if (fresh != null) messages = mergeHistory(messages, fresh)
+                busy = false
+                status = fallbackError.ifBlank { "Лимит бесплатной модели исчерпан, платная модель недоступна" }
+            }
+            return
+        }
+        var failedId = failedUserId
+        if (failedId.isBlank()) {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching { client().messages(p.sessionId) }.getOrNull()
+            }
+            if (loaded != null) failedId = findUserMessageAfter(loaded, p.afterMessageId)
+        }
+        if (failedId.isNotBlank()) {
+            val reverted = withContext(Dispatchers.IO) {
+                var ok = runCatching {
+                    client().revertStage(p.sessionId, failedId)
+                    client().revertCommit(p.sessionId)
+                }.isSuccess
+                if (!ok) {
+                    delay(600)
+                    ok = runCatching {
+                        client().revertStage(p.sessionId, failedId)
+                        client().revertCommit(p.sessionId)
+                    }.isSuccess
+                }
+                ok
+            }
+            if (!reverted) {
+                val fresh = withContext(Dispatchers.IO) {
+                    runCatching { client().recentMessages(p.sessionId) }.getOrNull()
+                }
                 withContext(Dispatchers.Main) {
                     liveClear()
-                    val loaded = withContext(Dispatchers.IO) { client().recentMessages(sessionId) }
-                    val merged = mergeHistory(messages, loaded)
-                    messages = if (execError.isNotBlank() && merged.none { m ->
-                            m.blocks.any { it is ErrorBlock && it.text == execError }
-                        }) {
-                        merged + ChatMessage(
-                            "err-" + sessionId, "assistant", listOf(ErrorBlock(execError)),
-                            created = System.currentTimeMillis()
-                        )
-                    } else merged
+                    if (fresh != null) messages = mergeHistory(messages, fresh)
                     busy = false
+                    status = "Не удалось откатить запрос после лимита бесплатной модели"
                 }
-                checkPending(sessionId)
-                refreshContext(sessionId)
+                return
             }
         }
+        val fresh = withContext(Dispatchers.IO) {
+            runCatching { client().messages(p.sessionId) }.getOrNull()
+        }
+        val canContinue = withContext(Dispatchers.Main) {
+            if (current?.id != p.sessionId || !busy) {
+                busy = false
+                liveClear()
+                false
+            } else {
+                if (fresh != null) {
+                    messages = fresh
+                } else if (failedId.isNotBlank()) {
+                    val idx = messages.indexOfLast { it.id == failedId }
+                    if (idx >= 0) {
+                        messages = messages.take(idx)
+                    } else {
+                        val localIdx = messages.indexOfLast { it.id.startsWith("local-") }
+                        if (localIdx >= 0) messages = messages.take(localIdx)
+                    }
+                }
+                messages = messages + ChatMessage(
+                    "local-" + System.currentTimeMillis(), "user", listOf(TextBlock(p.text)), p.files,
+                    created = System.currentTimeMillis()
+                )
+                status = ""
+                liveClear()
+                true
+            }
+        }
+        if (!canContinue) return
+        val preopened = withContext(Dispatchers.IO) {
+            runCatching { client().openEventStream() }.getOrNull()
+        }
+        try {
+            withContext(Dispatchers.IO) {
+                val variantForPaid = variantForModel(p.variant, paidChoice.model)
+                if (p.commandName.isNotBlank()) {
+                    client().sendCommand(
+                        p.sessionId, p.commandName, p.commandText,
+                        paidChoice.model.providerId, paidChoice.model.modelId,
+                        variantForPaid, p.agent
+                    )
+                } else {
+                    client().sendAsync(
+                        p.sessionId, p.text, p.files,
+                        paidChoice.model.providerId, paidChoice.model.modelId,
+                        variantForPaid, p.agent,
+                        mentions = p.mentions
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            runCatching { preopened?.close() }
+            withContext(Dispatchers.Main) {
+                status = friendlyError(e)
+                busy = false
+            }
+            return
+        }
+        streamSession(
+            p.sessionId,
+            autoUsedFree = false,
+            autoPrompt = null,
+            onAutoLimit = null,
+            initialStream = preopened
+        )
     }
 
     fun copyToClipboard(label: String, text: String) {
@@ -1272,6 +1578,33 @@ private fun App() {
             "export" -> { exportSession(); return true }
         }
         if (commands.any { it.name == name }) {
+            val wasAuto = providerId == AUTO_PROVIDER_ID
+            val commandAuto = if (wasAuto) autoChoice(models, autoBlockedUntil) else null
+            if (wasAuto && commandAuto == null) {
+                status = "Для «Авто!» не найдены модели DeepSeek Flash"
+                return true
+            }
+            val commandProvider = commandAuto?.model?.providerId ?: providerId
+            val commandModel = commandAuto?.model?.modelId ?: modelId
+            val commandVariant = if (wasAuto) variantForModel(variant, commandAuto?.model) else variant
+            val afterId = messages.lastOrNull {
+                !it.id.startsWith("local-") && !it.id.startsWith("err-")
+            }?.id.orEmpty()
+            val autoPrompt = if (wasAuto) {
+                AutoPrompt(
+                    sessionId = s.id,
+                    text = text,
+                    files = emptyList(),
+                    mentions = emptyList(),
+                    agent = agent,
+                    variant = variant,
+                    userMessageId = "",
+                    commandName = name,
+                    commandText = args,
+                    afterMessageId = afterId
+                )
+            } else null
+            val autoFreePlanned = wasAuto && commandAuto?.free == true
             busy = true
             status = ""
             liveAssistantId = null
@@ -1281,16 +1614,42 @@ private fun App() {
                 created = System.currentTimeMillis()
             )
             scope.launch {
+                var preopened: EventStream? = null
+                if (autoFreePlanned) {
+                    preopened = withContext(Dispatchers.IO) {
+                        runCatching { client().openEventStream() }.getOrNull()
+                    }
+                }
                 try {
                     withContext(Dispatchers.IO) {
-                        client().sendCommand(s.id, name, args, providerId, modelId, variant, agent)
+                        client().sendCommand(s.id, name, args, commandProvider, commandModel, commandVariant, agent)
                     }
                 } catch (e: Exception) {
-                    status = e.message ?: "Ошибка"
-                    busy = false
+                    runCatching { preopened?.close() }
+                    preopened = null
+                    val msg = e.message ?: ""
+                    val errJson = (e as? ApiException)?.body?.let { parseErrorObject(it) }
+                    if (autoFreePlanned && autoPrompt != null &&
+                        (isLimitErrorText(msg) || isLimitErrorInfo(structuredErrorInfo(errJson)))
+                    ) {
+                        retryAutoWithPaid(autoPrompt, errJson, "", msg)
+                    } else {
+                        status = e.message ?: "Ошибка"
+                        busy = false
+                    }
                     return@launch
                 }
-                streamSession(s.id)
+                if (autoFreePlanned && autoPrompt != null) {
+                    streamSession(
+                        s.id,
+                        autoUsedFree = true,
+                        autoPrompt = autoPrompt,
+                        initialStream = preopened
+                    ) { p, err, uid -> retryAutoWithPaid(p, err, uid) }
+                } else {
+                    preopened?.close()
+                    streamSession(s.id)
+                }
             }
             return true
         }
@@ -1491,8 +1850,24 @@ private fun App() {
             pickedMentions = emptyList()
             return
         }
+        val wasAuto = providerId == AUTO_PROVIDER_ID
+        val autoPick = if (wasAuto) autoChoice(models, autoBlockedUntil) else null
+        if (wasAuto && autoPick == null) {
+            status = "Для «Авто!» не найдены модели DeepSeek Flash"
+            return
+        }
+        val autoFreePlanned = wasAuto && autoPick?.free == true
+        val sendProvider = autoPick?.model?.providerId ?: providerId
+        val sendModel = autoPick?.model?.modelId ?: modelId
+        val sendVariant = if (wasAuto) variantForModel(variant, autoPick?.model) else variant
         val sent = attachments
         val mentionFiles = buildMentionFiles(text, pickedMentions, s.directory)
+        val afterId = messages.lastOrNull {
+            !it.id.startsWith("local-") && !it.id.startsWith("err-")
+        }?.id.orEmpty()
+        val autoPrompt = if (wasAuto) {
+            AutoPrompt(s.id, text, sent, mentionFiles, agent, variant, "", afterMessageId = afterId)
+        } else null
         input = ""
         attachments = emptyList()
         pickedMentions = emptyList()
@@ -1505,21 +1880,48 @@ private fun App() {
             created = System.currentTimeMillis()
         )
         scope.launch {
+            var sentMsgId = ""
+            var preopened: EventStream? = null
+            if (autoFreePlanned && autoPrompt != null) {
+                preopened = withContext(Dispatchers.IO) {
+                    runCatching { client().openEventStream() }.getOrNull()
+                }
+            }
             try {
                 withDnsRetry {
                     withContext(Dispatchers.IO) {
-                        client().sendAsync(
-                            s.id, text, sent, providerId, modelId, variant, agent,
+                        sentMsgId = client().sendAsync(
+                            s.id, text, sent, sendProvider, sendModel, sendVariant, agent,
                             mentions = mentionFiles
                         )
                     }
                 }
             } catch (e: Exception) {
-                status = friendlyError(e)
-                busy = false
+                runCatching { preopened?.close() }
+                preopened = null
+                val msg = e.message ?: ""
+                val errJson = (e as? ApiException)?.body?.let { parseErrorObject(it) }
+                if (autoFreePlanned && autoPrompt != null &&
+                    (isLimitErrorText(msg) || isLimitErrorInfo(structuredErrorInfo(errJson)))
+                ) {
+                    retryAutoWithPaid(autoPrompt.copy(userMessageId = sentMsgId), errJson, sentMsgId, msg)
+                } else {
+                    status = friendlyError(e)
+                    busy = false
+                }
                 return@launch
             }
-            streamSession(s.id)
+            if (autoFreePlanned && autoPrompt != null) {
+                streamSession(
+                    s.id,
+                    autoUsedFree = true,
+                    autoPrompt = autoPrompt.copy(userMessageId = sentMsgId),
+                    initialStream = preopened
+                ) { p, err, uid -> retryAutoWithPaid(p, err, uid) }
+            } else {
+                preopened?.close()
+                streamSession(s.id)
+            }
         }
     }
 
@@ -1694,7 +2096,41 @@ private fun App() {
     }
 
     val liveBlocks: List<Block> = liveOrder.mapNotNull { liveParts[it] }
-    val contextLimit = models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.contextLimit ?: 0L
+    val autoNowUi = autoNow
+    val autoActiveChoice = if (providerId == AUTO_PROVIDER_ID) {
+        autoChoice(models, autoBlockedUntil, autoNowUi)
+    } else null
+    val contextLimit = if (providerId == AUTO_PROVIDER_ID) {
+        val t = autoTargets(models)
+        (autoActiveChoice?.model ?: t.free ?: t.paid)?.contextLimit ?: 0L
+    } else models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.contextLimit ?: 0L
+    val autoInfo = if (providerId == AUTO_PROVIDER_ID) {
+        val now = autoNowUi
+        val choice = autoActiveChoice
+        when {
+            choice == null -> ""
+            choice.free -> "Авто!: бесплатная DeepSeek Flash"
+            else -> {
+                val t = autoTargets(models)
+                if (t.free == null) {
+                    "Авто!: платная DeepSeek Flash"
+                } else if (autoBlockedUntil > now) {
+                    val until = autoBlockedUntil
+                    val fmt = if (until - now < 24L * 60 * 60 * 1000) DateFormat.getTimeFormat(context)
+                        else DateFormat.getMediumDateFormat(context)
+                    "Авто!: платная DeepSeek Flash (бесплатная — с ${fmt.format(Date(until))})"
+                } else "Авто!: платная DeepSeek Flash"
+            }
+        }
+    } else ""
+    val variantOptions = if (providerId == AUTO_PROVIDER_ID) {
+        val t = autoTargets(models)
+        val variants = autoActiveChoice?.model?.variants
+            ?: (t.free?.variants.orEmpty() + t.paid?.variants.orEmpty())
+        variants.distinct().filter { it.isNotBlank() && it != "none" }
+    } else {
+        models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.variants.orEmpty()
+    }
     val visibleModels = models.filter {
         val key = it.providerId + "/" + it.modelId
         key !in hiddenModels || (it.providerId == providerId && it.modelId == modelId)
@@ -1808,9 +2244,10 @@ private fun App() {
                 Screen.CHAT -> ChatScreen(
                     title = current?.title ?: "Чат",
                     messages = messages, liveBlocks = if (busy) liveBlocks else emptyList(), busy = busy, status = status,
+                    autoInfo = autoInfo,
                     input = input, attachments = attachments,
                     models = visibleModels, providerId = providerId, modelId = modelId,
-                    variant = variant,
+                    variant = variant, variantOptions = variantOptions,
                     contextUsed = contextUsed, contextLimit = contextLimit,
                     commands = commands,
                     recording = recording, recordSeconds = recordSeconds, transcribing = transcribing,
@@ -1928,7 +2365,7 @@ private fun App() {
                     modelId = mi.modelId
                     prefs.providerId = mi.providerId
                     prefs.modelId = mi.modelId
-                    if (variant.isNotBlank() && variant !in mi.variants) {
+                    if (mi.providerId != AUTO_PROVIDER_ID && variant.isNotBlank() && variant !in mi.variants) {
                         variant = ""
                         prefs.variant = ""
                     }
@@ -3366,9 +3803,10 @@ private fun MentionPickerDialog(
 @Composable
 private fun ChatScreen(
     title: String, messages: List<ChatMessage>, liveBlocks: List<Block>, busy: Boolean, status: String,
+    autoInfo: String,
     input: String, attachments: List<Attachment>,
     models: List<ModelInfo>, providerId: String, modelId: String,
-    variant: String,
+    variant: String, variantOptions: List<String>,
     contextUsed: Long, contextLimit: Long,
     commands: List<CommandInfo>,
     onInput: (String) -> Unit, onSend: () -> Unit,
@@ -3393,14 +3831,20 @@ private fun ChatScreen(
     onBack: () -> Unit, onSettings: () -> Unit
 ) {
     val context = LocalContext.current
-    val currentModelName = models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.name
-        ?: prettyModel(modelId)
+    val currentModelName = if (providerId == AUTO_PROVIDER_ID) AUTO_DISPLAY_NAME
+        else models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.name
+            ?: prettyModel(modelId)
     var variantMenu by remember { mutableStateOf(false) }
     var agentMenu by remember { mutableStateOf(false) }
     var sessionMenu by remember { mutableStateOf(false) }
     var addMenu by remember { mutableStateOf(false) }
-    val currentVariants = models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.variants ?: emptyList()
-    val variantLabel = if (variant.isBlank() || variant == "default") "Default" else variant.replaceFirstChar { it.uppercase() }
+    val currentVariants = variantOptions
+    val effectiveVariant = if (
+        variant.isBlank() || variant == "default" ||
+        (currentVariants.isNotEmpty() && variant !in currentVariants)
+    ) "" else variant
+    val variantLabel = if (effectiveVariant.isBlank()) "Default"
+        else effectiveVariant.replaceFirstChar { it.uppercase() }
     val contextFraction = if (contextLimit > 0) (contextUsed.toFloat() / contextLimit).coerceIn(0f, 1f) else 0f
     val slashQuery = if (input.startsWith("/") && !input.contains(' ')) input.drop(1) else null
     val builtinCommands = listOf(
@@ -3955,6 +4399,12 @@ private fun ChatScreen(
                     )
                 }
             }
+            if (autoInfo.isNotBlank()) Text(
+                autoInfo,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp)
+            )
             if (status.isNotBlank()) Text(status, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 12.dp))
             if (attachments.isNotEmpty()) {
                 Row(
@@ -4608,6 +5058,14 @@ private fun ModelPickerDialog(
         query.isBlank() || it.name.contains(query, ignoreCase = true) || it.modelId.contains(query, ignoreCase = true)
     }
     val grouped = filtered.groupBy { it.providerName }.toSortedMap()
+    val q = query.trim()
+    val showAuto = q.isBlank() ||
+        AUTO_DISPLAY_NAME.contains(q, ignoreCase = true) ||
+        "авто".contains(q, ignoreCase = true) ||
+        "auto".contains(q, ignoreCase = true) ||
+        "deepseek".contains(q, ignoreCase = true) ||
+        "flash".contains(q, ignoreCase = true)
+    val autoCurrent = providerId == AUTO_PROVIDER_ID
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -4633,7 +5091,7 @@ private fun ModelPickerDialog(
                     leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) }
                 )
                 Spacer(Modifier.height(8.dp))
-                if (filtered.isEmpty()) {
+                if (filtered.isEmpty() && (models.isEmpty() || !showAuto)) {
                     Text(
                         "Модели не загрузились. Нажмите ↻ или «Настроить модели».",
                         fontSize = 13.sp,
@@ -4642,6 +5100,39 @@ private fun ModelPickerDialog(
                     )
                 }
                 LazyColumn(Modifier.weight(1f, fill = false)) {
+                    if (showAuto) {
+                        item(key = "auto") {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onPick(AUTO_MODEL_INFO) }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        AUTO_DISPLAY_NAME,
+                                        fontSize = 15.sp,
+                                        color = if (autoCurrent) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        "DeepSeek Flash: бесплатно, при лимите — платная",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (autoCurrent) {
+                                    Icon(
+                                        Icons.Filled.Check,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                     grouped.forEach { (provider, list) ->
                         item {
                             Text(

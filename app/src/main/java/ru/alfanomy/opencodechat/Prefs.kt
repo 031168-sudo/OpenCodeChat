@@ -67,12 +67,22 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putString("password", v).apply()
 
     var providerId: String
-        get() = sp.getString("providerId", "opencode") ?: "opencode"
+        get() = sp.getString("providerId", AUTO_PROVIDER_ID) ?: AUTO_PROVIDER_ID
         set(v) = sp.edit().putString("providerId", v).apply()
 
     var modelId: String
-        get() = sp.getString("modelId", "deepseek-v4.1-flash") ?: "deepseek-v4.1-flash"
+        get() = sp.getString("modelId", AUTO_MODEL_ID) ?: AUTO_MODEL_ID
         set(v) = sp.edit().putString("modelId", v).apply()
+
+    /** До какого времени бесплатная модель в режиме «Авто!» считается исчерпанной. */
+    var autoFreeBlockedUntil: Long
+        get() = sp.getLong("autoFreeBlockedUntil", 0L)
+        set(v) = sp.edit().putLong("autoFreeBlockedUntil", v).apply()
+
+    /** Сколько раз подряд бесплатная модель упёрлась в лимит (для паузы). */
+    var autoFreeStrikes: Int
+        get() = sp.getInt("autoFreeStrikes", 0)
+        set(v) = sp.edit().putInt("autoFreeStrikes", v).apply()
 
     var agent: String
         get() = sp.getString("agent", "build") ?: "build"
