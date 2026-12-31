@@ -2250,8 +2250,6 @@ private fun App() {
                     title = current?.title ?: "Чат",
                     messages = messages, liveBlocks = if (busy) liveBlocks else emptyList(), busy = busy, status = status,
                     autoInfo = autoInfo,
-                    autoModelName = autoActiveName,
-                    autoIsFree = autoActiveChoice?.free == true,
                     input = input, attachments = attachments,
                     models = visibleModels, providerId = providerId, modelId = modelId,
                     variant = variant, variantOptions = variantOptions,
@@ -3811,7 +3809,6 @@ private fun MentionPickerDialog(
 private fun ChatScreen(
     title: String, messages: List<ChatMessage>, liveBlocks: List<Block>, busy: Boolean, status: String,
     autoInfo: String,
-    autoModelName: String, autoIsFree: Boolean,
     input: String, attachments: List<Attachment>,
     models: List<ModelInfo>, providerId: String, modelId: String,
     variant: String, variantOptions: List<String>,
@@ -3839,7 +3836,6 @@ private fun ChatScreen(
     onBack: () -> Unit, onSettings: () -> Unit
 ) {
     val context = LocalContext.current
-    val autoActive = providerId == AUTO_PROVIDER_ID && autoModelName.isNotBlank()
     val currentModelName = if (providerId == AUTO_PROVIDER_ID) AUTO_DISPLAY_NAME
         else models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.name
             ?: prettyModel(modelId)
@@ -4641,58 +4637,34 @@ private fun ChatScreen(
                                 .clickable { onOpenModelPicker() }
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
-                            if (autoActive) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f, fill = false)) {
-                                        Text(
-                                            "Авто! · " + if (autoIsFree) "бесплатная" else "платная",
-                                            fontSize = 13.sp,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            autoModelName,
-                                            fontSize = 10.sp,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Spacer(Modifier.size(2.dp))
-                                    Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            } else {
-                                val density = LocalDensity.current
-                                val measurer = rememberTextMeasurer()
-                                val arrowPx = with(density) { 18.dp.toPx() }
-                                val gapPx = with(density) { 2.dp.toPx() }
-                                val availablePx = with(density) { maxWidth.toPx() } - arrowPx - gapPx
-                                val baseStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = 14.sp,
-                                    fontFamily = LocalTextStyle.current.fontFamily
-                                )
-                                val measured = measurer.measure(
-                                    AnnotatedString(currentModelName),
-                                    style = baseStyle,
+                            val density = LocalDensity.current
+                            val measurer = rememberTextMeasurer()
+                            val arrowPx = with(density) { 18.dp.toPx() }
+                            val gapPx = with(density) { 2.dp.toPx() }
+                            val availablePx = with(density) { maxWidth.toPx() } - arrowPx - gapPx
+                            val baseStyle = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = 14.sp,
+                                fontFamily = LocalTextStyle.current.fontFamily
+                            )
+                            val measured = measurer.measure(
+                                AnnotatedString(currentModelName),
+                                style = baseStyle,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            val fit = if (measured.size.width > 0)
+                                (availablePx / measured.size.width).coerceIn(0f, 1f) else 1f
+                            val fittedSize = (14f * fit).coerceAtLeast(8f).sp
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    currentModelName,
+                                    fontSize = fittedSize,
                                     maxLines = 1,
-                                    softWrap = false
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                val fit = if (measured.size.width > 0)
-                                    (availablePx / measured.size.width).coerceIn(0f, 1f) else 1f
-                                val fittedSize = (14f * fit).coerceAtLeast(8f).sp
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        currentModelName,
-                                        fontSize = fittedSize,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Spacer(Modifier.size(2.dp))
-                                    Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
+                                Spacer(Modifier.size(2.dp))
+                                Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }
