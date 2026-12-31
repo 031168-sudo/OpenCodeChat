@@ -2104,22 +2104,27 @@ private fun App() {
         val t = autoTargets(models)
         (autoActiveChoice?.model ?: t.free ?: t.paid)?.contextLimit ?: 0L
     } else models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.contextLimit ?: 0L
+    val autoActiveName = if (providerId == AUTO_PROVIDER_ID) {
+        val t = autoTargets(models)
+        autoActiveChoice?.model?.name ?: t.free?.name ?: t.paid?.name ?: ""
+    } else ""
     val autoInfo = if (providerId == AUTO_PROVIDER_ID) {
         val now = autoNowUi
         val choice = autoActiveChoice
+        val name = autoActiveName.ifBlank { "DeepSeek Flash" }
         when {
             choice == null -> ""
-            choice.free -> "Авто!: бесплатная DeepSeek Flash"
+            choice.free -> "Сейчас работает: $name (бесплатная)"
             else -> {
                 val t = autoTargets(models)
                 if (t.free == null) {
-                    "Авто!: платная DeepSeek Flash"
+                    "Сейчас работает: $name (платная)"
                 } else if (autoBlockedUntil > now) {
                     val until = autoBlockedUntil
                     val fmt = if (until - now < 24L * 60 * 60 * 1000) DateFormat.getTimeFormat(context)
                         else DateFormat.getMediumDateFormat(context)
-                    "Авто!: платная DeepSeek Flash (бесплатная — с ${fmt.format(Date(until))})"
-                } else "Авто!: платная DeepSeek Flash"
+                    "Сейчас работает: $name (платная; бесплатная — с ${fmt.format(Date(until))})"
+                } else "Сейчас работает: $name (платная)"
             }
         }
     } else ""
@@ -2245,6 +2250,8 @@ private fun App() {
                     title = current?.title ?: "Чат",
                     messages = messages, liveBlocks = if (busy) liveBlocks else emptyList(), busy = busy, status = status,
                     autoInfo = autoInfo,
+                    autoModelName = autoActiveName,
+                    autoIsFree = autoActiveChoice?.free == true,
                     input = input, attachments = attachments,
                     models = visibleModels, providerId = providerId, modelId = modelId,
                     variant = variant, variantOptions = variantOptions,
@@ -3804,6 +3811,7 @@ private fun MentionPickerDialog(
 private fun ChatScreen(
     title: String, messages: List<ChatMessage>, liveBlocks: List<Block>, busy: Boolean, status: String,
     autoInfo: String,
+    autoModelName: String, autoIsFree: Boolean,
     input: String, attachments: List<Attachment>,
     models: List<ModelInfo>, providerId: String, modelId: String,
     variant: String, variantOptions: List<String>,
@@ -3831,6 +3839,7 @@ private fun ChatScreen(
     onBack: () -> Unit, onSettings: () -> Unit
 ) {
     val context = LocalContext.current
+    val autoActive = providerId == AUTO_PROVIDER_ID && autoModelName.isNotBlank()
     val currentModelName = if (providerId == AUTO_PROVIDER_ID) AUTO_DISPLAY_NAME
         else models.firstOrNull { it.providerId == providerId && it.modelId == modelId }?.name
             ?: prettyModel(modelId)
@@ -4402,8 +4411,8 @@ private fun ChatScreen(
             if (autoInfo.isNotBlank()) Text(
                 autoInfo,
                 fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 12.dp)
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
             )
             if (status.isNotBlank()) Text(status, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(horizontal = 12.dp))
             if (attachments.isNotEmpty()) {
@@ -4632,34 +4641,58 @@ private fun ChatScreen(
                                 .clickable { onOpenModelPicker() }
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
-                            val density = LocalDensity.current
-                            val measurer = rememberTextMeasurer()
-                            val arrowPx = with(density) { 18.dp.toPx() }
-                            val gapPx = with(density) { 2.dp.toPx() }
-                            val availablePx = with(density) { maxWidth.toPx() } - arrowPx - gapPx
-                            val baseStyle = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 14.sp,
-                                fontFamily = LocalTextStyle.current.fontFamily
-                            )
-                            val measured = measurer.measure(
-                                AnnotatedString(currentModelName),
-                                style = baseStyle,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                            val fit = if (measured.size.width > 0)
-                                (availablePx / measured.size.width).coerceIn(0f, 1f) else 1f
-                            val fittedSize = (14f * fit).coerceAtLeast(8f).sp
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    currentModelName,
-                                    fontSize = fittedSize,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
+                            if (autoActive) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f, fill = false)) {
+                                        Text(
+                                            "Авто! · " + if (autoIsFree) "бесплатная" else "платная",
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            autoModelName,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Spacer(Modifier.size(2.dp))
+                                    Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            } else {
+                                val density = LocalDensity.current
+                                val measurer = rememberTextMeasurer()
+                                val arrowPx = with(density) { 18.dp.toPx() }
+                                val gapPx = with(density) { 2.dp.toPx() }
+                                val availablePx = with(density) { maxWidth.toPx() } - arrowPx - gapPx
+                                val baseStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = 14.sp,
+                                    fontFamily = LocalTextStyle.current.fontFamily
                                 )
-                                Spacer(Modifier.size(2.dp))
-                                Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val measured = measurer.measure(
+                                    AnnotatedString(currentModelName),
+                                    style = baseStyle,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                val fit = if (measured.size.width > 0)
+                                    (availablePx / measured.size.width).coerceIn(0f, 1f) else 1f
+                                val fittedSize = (14f * fit).coerceAtLeast(8f).sp
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        currentModelName,
+                                        fontSize = fittedSize,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.size(2.dp))
+                                    Icon(Icons.Filled.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                         }
                     }
