@@ -2108,26 +2108,7 @@ private fun App() {
         val t = autoTargets(models)
         autoActiveChoice?.model?.name ?: t.free?.name ?: t.paid?.name ?: ""
     } else ""
-    val autoInfo = if (providerId == AUTO_PROVIDER_ID) {
-        val now = autoNowUi
-        val choice = autoActiveChoice
-        val name = autoActiveName.ifBlank { "DeepSeek Flash" }
-        when {
-            choice == null -> ""
-            choice.free -> "Сейчас работает: $name (бесплатная)"
-            else -> {
-                val t = autoTargets(models)
-                if (t.free == null) {
-                    "Сейчас работает: $name (платная)"
-                } else if (autoBlockedUntil > now) {
-                    val until = autoBlockedUntil
-                    val fmt = if (until - now < 24L * 60 * 60 * 1000) DateFormat.getTimeFormat(context)
-                        else DateFormat.getMediumDateFormat(context)
-                    "Сейчас работает: $name (платная; бесплатная — с ${fmt.format(Date(until))})"
-                } else "Сейчас работает: $name (платная)"
-            }
-        }
-    } else ""
+    val autoInfo = if (providerId == AUTO_PROVIDER_ID) autoActiveName.ifBlank { "DeepSeek Flash" } else ""
     val variantOptions = if (providerId == AUTO_PROVIDER_ID) {
         val t = autoTargets(models)
         val variants = autoActiveChoice?.model?.variants
